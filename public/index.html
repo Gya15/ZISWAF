@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ZISWAF Digital Amanah — Sistem Informasi Manajemen ZISWAF Privacy-First</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Lora:wght@400;500;600&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="workspace-layout" id="workspaceLayout">
+    <!-- Floating Desktop Toolbar (di luar kanvas Figma 390x844 agar desain Figma 100% murni) -->
+    <div class="desktop-utility-bar" aria-label="Kontrol demonstrasi purwarupa">
+      <button type="button" class="utility-pill" id="btnToggleInspector">
+        <span>Inspeksi Privacy-First &amp; Kriptografi</span>
+      </button>
+      <button type="button" class="utility-pill utility-pill--subtle" id="btnResetDemo" title="Kembalikan data simulasi ke kondisi awal">
+        <span>Reset Simulasi</span>
+      </button>
+    </div>
+
+    <!-- Kanvas Aplikasi Utama ZISWAF Digital Amanah (Sesuai Desain Figma) -->
+    <main class="device-stage" aria-label="Aplikasi ZISWAF Digital Amanah">
+      <div class="amanah-phone" id="appRoot"></div>
+    </main>
+
+    <!-- Panel Pendamping Desktop: Bukti Zero-Knowledge, Web Crypto API, RBAC, & Landasan Syariah -->
+    <aside class="inspector-drawer hidden" id="inspectorDrawer" aria-label="Panel Bukti Kriptografi dan Arsitektur">
+      <div class="inspector-inner" id="inspectorContent"></div>
+    </aside>
+  </div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

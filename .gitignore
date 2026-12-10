@@ -1,0 +1,13 @@
+# Dependencies
+node_modules/
+
+# Environment variables & secrets (NFR-12: gunakan .env.example sebagai template)
+.env
+.env.local
+.env.*.local
+
+# Logs & OS artifacts
+*.log
+npm-debug.log*
+Thumbs.db
+.DS_Store

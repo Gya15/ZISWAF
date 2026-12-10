@@ -1,0 +1,33 @@
+{
+  "name": "sim-ziswaf-digital-amanah",
+  "version": "1.0.0",
+  "description": "Sistem Informasi Manajemen ZISWAF Berbasis Privacy-First dan Prinsip Digital Amanah (Kelompok 2 - ICT dan Islam)",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "test": "node tests/acceptance.test.js",
+    "db:up": "docker compose up -d",
+    "db:down": "docker compose down",
+    "db:reset": "docker compose down -v && docker compose up -d",
+    "db:logs": "docker compose logs -f postgres",
+    "db:seed": "node server/db/seed-cli.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "ziswaf",
+    "privacy-first",
+    "digital-amanah",
+    "postgresql",
+    "docker",
+    "web-crypto",
+    "rbac",
+    "zero-knowledge"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "pg": "^8.20.0"
+  }
+}
