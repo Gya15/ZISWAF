@@ -1,11 +1,5 @@
-const crypto = require('crypto');
 const { readConfig } = require('../config');
 const repo = require('../db/repository');
-const {
-  provisionLeastPrivilegeRoleAndSchema,
-  ensurePostgresReady,
-  getPostgresStatus,
-} = require('../db/postgres');
 const { hashPassword, verifyPassword, generateSessionToken } = require('../security/password');
 const {
   checkLoginAllowed,
@@ -89,42 +83,6 @@ async function handleApiRequest(req, res, pathname, searchParams) {
         demo_mode_enabled: cfg.SHOW_DEMO_CREDENTIALS_CARD,
         reset_simulation_enabled: cfg.ENABLE_DEMO_MODE,
         passwordless_demo_login_enabled: cfg.ALLOW_PASSWORDLESS_DEMO_LOGIN,
-      });
-    }
-
-    // ------------------------------------------------------------------------
-    // POST /api/system/db-migrate — Inisialisasi satu-kali skema & role ziswaf_app di Cloud Postgres
-    // Hanya aktif sementara apabila DB_MIGRATION_SECRET disetel di environment server.
-    // ------------------------------------------------------------------------
-    if (method === 'POST' && pathname === '/api/system/db-migrate') {
-      const migrationSecret = String(process.env.DB_MIGRATION_SECRET || '').trim();
-      if (!migrationSecret || migrationSecret.length < 24) {
-        return sendJson(res, 404, { ok: false, error: 'Endpoint API tidak ditemukan.' });
-      }
-      const authHeader = String(req.headers.authorization || '');
-      const providedToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      const expectedBuf = Buffer.from(migrationSecret, 'utf8');
-      const providedBuf = Buffer.from(providedToken, 'utf8');
-      if (
-        expectedBuf.length !== providedBuf.length ||
-        !crypto.timingSafeEqual(expectedBuf, providedBuf)
-      ) {
-        return sendJson(res, 401, { ok: false, error: 'Token migrasi sistem tidak valid.' });
-      }
-
-      const roleInfo = await provisionLeastPrivilegeRoleAndSchema();
-      const ready = await ensurePostgresReady(true);
-      const status = getPostgresStatus();
-      return sendJson(res, 200, {
-        ok: ready,
-        migrated_role: {
-          db_user: roleInfo.db_user,
-          rolsuper: Boolean(roleInfo.rolsuper),
-          rolbypassrls: Boolean(roleInfo.rolbypassrls),
-          rolcreatedb: Boolean(roleInfo.rolcreatedb),
-          rolcreaterole: Boolean(roleInfo.rolcreaterole),
-        },
-        db_status: status,
       });
     }
 
