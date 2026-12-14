@@ -34,7 +34,9 @@ async function usePg() {
   const ready = await ensurePostgresReady(false);
   if (!ready && cfg.DB_MODE === 'postgres') {
     const err = new Error(
-      'Basis data PostgreSQL (Docker) belum aktif. Jalankan "docker compose up -d" terlebih dahulu (NFR-08).'
+      cfg.isProduction
+        ? 'Basis data Cloud PostgreSQL belum terhubung atau gagal diakses.'
+        : 'Basis data PostgreSQL (Docker) belum aktif. Jalankan "docker compose up -d" terlebih dahulu (NFR-08).'
     );
     err.statusCode = 503;
     throw err;

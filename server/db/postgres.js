@@ -42,6 +42,40 @@ function quoteLiteral(val) {
   return `'${String(val).replace(/'/g, "''")}'`;
 }
 
+function isLocalPostgresUrl(connUrl) {
+  if (!connUrl) return true;
+  try {
+    const u = new URL(connUrl);
+    const h = (u.hostname || '').toLowerCase();
+    return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === 'postgres';
+  } catch {
+    return false;
+  }
+}
+
+function buildPgConnectionOptions(connUrl, isPool = false) {
+  const isLocal = isLocalPostgresUrl(connUrl);
+  const opts = {
+    connectionString: connUrl,
+    connectionTimeoutMillis: isLocal ? (isPool ? 2000 : 4000) : 15000,
+  };
+  if (isPool) {
+    opts.max = process.env.VERCEL === '1' ? 3 : 10;
+    opts.idleTimeoutMillis = 30000;
+  }
+  if (!isLocal) {
+    try {
+      const u = new URL(connUrl);
+      if (!u.searchParams.has('sslmode') && !u.searchParams.has('ssl')) {
+        opts.ssl = true;
+      }
+    } catch {
+      // Biarkan parser bawaan pg menangani URL
+    }
+  }
+  return opts;
+}
+
 // Validasi tegas: tolak koneksi jika akun DB memiliki SUPERUSER atau BYPASSRLS
 function assertLeastPrivilegeRole(roleRow) {
   if (!roleRow) {
@@ -84,10 +118,7 @@ async function provisionLeastPrivilegeRoleAndSchema() {
     throw new Error('APP_DB_USER tidak boleh sama dengan akun superuser POSTGRES_USER.');
   }
 
-  const adminClient = new Client({
-    connectionString: cfg.ADMIN_DATABASE_URL,
-    connectionTimeoutMillis: 4000,
-  });
+  const adminClient = new Client(buildPgConnectionOptions(cfg.ADMIN_DATABASE_URL, false));
 
   await adminClient.connect();
   try {
@@ -118,8 +149,16 @@ async function provisionLeastPrivilegeRoleAndSchema() {
     }
 
     await adminClient.query(`GRANT CONNECT ON DATABASE ${dbIdent} TO ${appIdent}`);
-    await adminClient.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
-    await adminClient.query(`REVOKE CREATE ON SCHEMA public FROM ${appIdent}`);
+    try {
+      await adminClient.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
+    } catch {
+      // Pada layanan Managed Cloud Postgres tertentu, kepemilikan skema public dikelola oleh role platform
+    }
+    try {
+      await adminClient.query(`REVOKE CREATE ON SCHEMA public FROM ${appIdent}`);
+    } catch {
+      // Role baru secara default tidak memiliki hak CREATE pada skema public
+    }
     await adminClient.query(`GRANT USAGE ON SCHEMA public TO ${appIdent}`);
     await adminClient.query(
       `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ${APP_TABLES.join(', ')} TO ${appIdent}`
@@ -150,12 +189,7 @@ function getPool() {
       pool.end().catch(() => {});
     }
     poolConnStr = cfg.DATABASE_URL;
-    pool = new Pool({
-      connectionString: cfg.DATABASE_URL,
-      max: 10,
-      connectionTimeoutMillis: 2000,
-      idleTimeoutMillis: 30000,
-    });
+    pool = new Pool(buildPgConnectionOptions(cfg.DATABASE_URL, true));
     pool.on('error', () => {
       pgReady = false;
     });
@@ -204,8 +238,10 @@ async function verifyAndInitRuntimePool() {
   // Tolak keras jika akun runtime masih memiliki SUPERUSER atau BYPASSRLS!
   assertLeastPrivilegeRole(roleRow);
 
+  const cfg = readConfig();
+  const hostTag = isLocalPostgresUrl(cfg.DATABASE_URL) ? 'Docker' : 'Cloud SSL';
   const ver = roleRow.ver || '16';
-  pgVersionLabel = `PostgreSQL ${ver.split(' ')[0]} (Docker • Role: ${roleRow.db_user} [NOSUPERUSER, NOBYPASSRLS])`;
+  pgVersionLabel = `PostgreSQL ${ver.split(' ')[0]} (${hostTag} • Role: ${roleRow.db_user} [NOSUPERUSER, NOBYPASSRLS])`;
   activeRoleSecurity = {
     db_user: roleRow.db_user,
     rolsuper: Boolean(roleRow.rolsuper),

@@ -14,6 +14,20 @@ const VALID_ATTRIBUTES = ['Nomor telepon', 'Alamat surel', 'Kota domisili', 'Nam
 const VALID_ACCOUNT_STATUSES = ['ACTIVE', 'INACTIVE', 'SUSPENDED'];
 
 function readJsonBody(req) {
+  if (req.readableEnded && 'body' in req) {
+    try {
+      const preParsed = req.body;
+      if (!preParsed) return Promise.resolve({});
+      if (typeof preParsed === 'object' && !Buffer.isBuffer(preParsed)) {
+        return Promise.resolve(preParsed);
+      }
+      const str = Buffer.isBuffer(preParsed) ? preParsed.toString('utf8') : String(preParsed);
+      return Promise.resolve(str ? JSON.parse(str) : {});
+    } catch {
+      return Promise.reject(new Error('Format JSON tidak valid.'));
+    }
+  }
+
   return new Promise((resolve, reject) => {
     let raw = '';
     req.on('data', (chunk) => {
@@ -66,7 +80,8 @@ async function handleApiRequest(req, res, pathname, searchParams) {
     if (method === 'GET' && pathname === '/api/auth/config') {
       return sendJson(res, 200, {
         ok: true,
-        demo_mode_enabled: cfg.ENABLE_DEMO_MODE,
+        demo_mode_enabled: cfg.SHOW_DEMO_CREDENTIALS_CARD,
+        reset_simulation_enabled: cfg.ENABLE_DEMO_MODE,
         passwordless_demo_login_enabled: cfg.ALLOW_PASSWORDLESS_DEMO_LOGIN,
       });
     }

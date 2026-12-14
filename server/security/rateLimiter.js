@@ -4,6 +4,13 @@ const { readConfig } = require('../config');
 const attemptBuckets = new Map();
 
 function getClientIp(req) {
+  if (process.env.VERCEL === '1') {
+    const vercelIp =
+      req?.headers?.['x-vercel-forwarded-for'] || req?.headers?.['x-real-ip'];
+    if (vercelIp) {
+      return String(vercelIp).split(',')[0].trim();
+    }
+  }
   const socketIp = req?.socket?.remoteAddress || '127.0.0.1';
   return String(socketIp);
 }

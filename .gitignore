@@ -6,6 +6,9 @@ node_modules/
 .env.local
 .env.*.local
 
+# Vercel local linking metadata
+.vercel
+
 # Logs & OS artifacts
 *.log
 npm-debug.log*

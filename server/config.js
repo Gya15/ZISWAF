@@ -48,13 +48,16 @@ function readConfig() {
   const APP_DB_USER = process.env.APP_DB_USER || '';
   const APP_DB_PASSWORD = process.env.APP_DB_PASSWORD || '';
 
-  let ADMIN_DATABASE_URL = process.env.ADMIN_DATABASE_URL || '';
+  let ADMIN_DATABASE_URL =
+    process.env.ADMIN_DATABASE_URL || process.env.DATABASE_URL_UNPOOLED || '';
   if (!ADMIN_DATABASE_URL && POSTGRES_USER && POSTGRES_PASSWORD && POSTGRES_DB) {
     ADMIN_DATABASE_URL = `postgresql://${encodeURIComponent(POSTGRES_USER)}:${encodeURIComponent(POSTGRES_PASSWORD)}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}`;
   }
 
   // Runtime aplikasi TIDAK BOLEH jatuh kembali (fallback) ke akun superuser POSTGRES_USER!
-  let DATABASE_URL = process.env.DATABASE_URL || '';
+  // APP_DATABASE_URL menjadi prioritas utama (mis. role ziswaf_app di Vercel + Neon Postgres)
+  // agar tidak bentrok dengan variabel DATABASE_URL yang dikelola otomatis oleh integrasi Marketplace.
+  let DATABASE_URL = process.env.APP_DATABASE_URL || process.env.DATABASE_URL || '';
   if (!DATABASE_URL && APP_DB_USER && APP_DB_PASSWORD && POSTGRES_DB) {
     DATABASE_URL = `postgresql://${encodeURIComponent(APP_DB_USER)}:${encodeURIComponent(APP_DB_PASSWORD)}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}`;
   }
@@ -71,6 +74,9 @@ function readConfig() {
   // SEC-01 & AUTH-01: Fitur demo dikendalikan ketat oleh server dan selalu nonaktif di production.
   const ENABLE_DEMO_MODE =
     !isProduction && String(process.env.ENABLE_DEMO_MODE || 'false').toLowerCase() === 'true';
+  const SHOW_DEMO_CREDENTIALS_CARD =
+    ENABLE_DEMO_MODE ||
+    String(process.env.SHOW_DEMO_CREDENTIALS_CARD || 'false').toLowerCase() === 'true';
   const ALLOW_PASSWORDLESS_DEMO_LOGIN =
     !isProduction &&
     String(process.env.ALLOW_PASSWORDLESS_DEMO_LOGIN || 'false').toLowerCase() === 'true';
@@ -98,6 +104,7 @@ function readConfig() {
     HAS_ADMIN_PG_CREDENTIALS,
     RUNTIME_USES_SUPERUSER_CONFIG,
     ENABLE_DEMO_MODE,
+    SHOW_DEMO_CREDENTIALS_CARD,
     ALLOW_PASSWORDLESS_DEMO_LOGIN,
     LOGIN_MAX_ATTEMPTS,
     LOGIN_WINDOW_MS,
