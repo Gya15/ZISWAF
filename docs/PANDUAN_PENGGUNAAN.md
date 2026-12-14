@@ -15,16 +15,16 @@ Pastikan ketiga perintah ini sudah dijalankan secara berurutan di terminal:
 
 ---
 
-## Bagian A — Tombol Bantu di Pojok Kanan Atas (Tampilan Desktop)
+## Bagian A — Tombol Bantu di Pojok Kanan Atas (Tampilan Desktop, Terproteksi RBAC)
 
-Di luar kanvas utama aplikasi (`390×844` sesuai desain Figma), terdapat 2 tombol bantu di pojok kanan atas layar desktop:
-1. **`Inspeksi Privacy-First & Kriptografi`**: Membuka panel samping yang menampilkan secara *real-time*:
+Sesuai standar keamanan `SEC-01` dan `SEC-02`, tombol bantu di pojok kanan atas **tidak ditampilkan sebelum pengguna login**, dan hanya muncul sesuai kewenangan peran yang sedang aktif:
+1. **`Inspeksi Privacy-First & Kriptografi`** *(hanya tampil untuk **Auditor Syariah** dan **Muzakki**)*: Membuka panel samping yang menampilkan secara *real-time*:
    - Status koneksi mesin database (`PostgreSQL 16 (Docker)`).
-   - Tombol **Pindah Cepat Peran** (berpindah antar 4 aktor dalam 1 klik tanpa mengetik ulang).
+   - Mekanisme penyimpanan kunci aman di **IndexedDB (`extractable: false`)** tanpa `localStorage` (`SEC-03`).
    - *Fingerprint* kunci publik perangkat lokal (`RSA-OAEP 2048`).
    - Pratinjau *ciphertext* `AES-256-GCM`, `nonce` (96-bit), `auth_tag` (128-bit), dan `wrapped AES key` yang tersimpan di tabel `personal_info`.
    - Status *relay ciphertext* kasus `AKS-025` dan entri terbaru `access_logs`.
-2. **`Reset Simulasi`**: Mengembalikan seluruh isi tabel PostgreSQL dan kunci kriptografi lokal di browser ke kondisi awal simulasi.
+2. **`Reset Simulasi`** *(hanya tampil pada `ENABLE_DEMO_MODE=true` untuk petugas terautentikasi **Admin Keuangan**, **Admin Verifikasi**, atau **Auditor Syariah**)*: Mengembalikan seluruh isi tabel PostgreSQL dan kunci kriptografi lokal ke kondisi awal simulasi serta mencatat tindakan reset ke `access_logs`.
 
 ---
 

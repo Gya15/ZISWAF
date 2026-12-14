@@ -4,9 +4,9 @@ services:
     container_name: ziswaf-amanah-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-ziswaf_admin}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-amanah_db_2026}
-      POSTGRES_DB: ${POSTGRES_DB:-ziswaf_amanah}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER wajib diatur di file .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD wajib diatur di file .env}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB wajib diatur di file .env}
       TZ: Asia/Jakarta
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
@@ -14,7 +14,7 @@ services:
       - ziswaf_pgdata:/var/lib/postgresql/data
       - ./database/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ziswaf_admin} -d ${POSTGRES_DB:-ziswaf_amanah}"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 5s
       retries: 10

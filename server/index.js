@@ -1,7 +1,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { PORT, HOST } = require('./config');
+const { validateStartupConfig } = require('./config');
 const { applySecurityHeaders } = require('./security/password');
 const { handleApiRequest } = require('./routes/api');
 const { ensurePostgresReady, getPostgresStatus } = require('./db/postgres');
@@ -57,14 +57,18 @@ function createAppServer() {
 
 if (require.main === module) {
   (async () => {
+    const cfg = validateStartupConfig();
     await ensurePostgresReady(true);
     const dbStatus = getPostgresStatus();
     const server = createAppServer();
-    server.listen(PORT, HOST, () => {
-      console.log(`[ZISWAF Digital Amanah] Server berjalan di http://${HOST}:${PORT}`);
+    server.listen(cfg.PORT, cfg.HOST, () => {
+      console.log(`[ZISWAF Digital Amanah] Server berjalan di http://${cfg.HOST}:${cfg.PORT}`);
       console.log(`[ZISWAF Digital Amanah] Basis data aktif: ${dbStatus.engine_label}`);
     });
-  })();
+  })().catch((err) => {
+    console.error(`[STARTUP ERROR] ${err.message}`);
+    process.exit(1);
+  });
 }
 
 module.exports = { createAppServer };

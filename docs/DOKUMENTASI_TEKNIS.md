@@ -96,3 +96,19 @@ Jalankan `npm test` untuk mengeksekusi ke-12 skenario pengujian penerimaan secar
 - **`TC-10`**: Pembatasan fitur ekspor data hanya untuk pemilik akun Muzakki yang terautentikasi.
 - **`TC-11`**: Pengajuan penghapusan data menonaktifkan izin akses aktif dan menampilkan catatan retensi backup secara jujur.
 - **`TC-12`**: Validasi penolakan nominal transaksi negatif/nol dan kategori ZISWAF kosong.
+
+### Pengujian Regresi Keamanan & Kepatuhan QA (`QA-SEC-01` s.d. `QA-CFG-01`)
+
+Selain 12 skenario proposal, `npm test` juga memverifikasi seluruh 12 perbaikan hasil audit QA:
+- **`QA-SEC-01`**: Endpoint `/api/demo/reset` wajib mode pengembangan (`ENABLE_DEMO_MODE=true`) + sesi autentikasi petugas berwenang (`401`/`403` jika tidak berhak) + dicatat ke `access_logs`.
+- **`QA-SEC-02`**: Endpoint `/api/crypto/inspect` wajib autentikasi RBAC (`MUZAKKI` cakupan akun sendiri & `AUDITOR_SYARIAH`; menolak anonim `401` dan peran lain `403`).
+- **`QA-AUTH-01`**: Login mode demo tanpa kata sandi (`demoRole`) dinonaktifkan secara bawaan (`403 Forbidden`).
+- **`QA-AUTH-02`**: Pemeriksaan `account_status === 'ACTIVE'` saat login maupun validasi setiap sesi berjalan, disertai endpoint administratif `PATCH /api/users/:code/status` (`FR-25`).
+- **`QA-AUTH-03`**: Pembatasan percobaan login gagal berulang (*brute-force rate limiting*) per IP & akun dengan respons `429 Too Many Requests` dan header `Retry-After`.
+- **`QA-SEC-03`**: Penyimpanan kunci privat RSA-OAEP menggunakan objek `CryptoKey` *non-extractable* (`extractable: false`) langsung di **IndexedDB** (tanpa `localStorage` dan tanpa ekspor JWK kunci privat).
+- **`QA-AUD-01`**: Penghapusan bypass `silentBootstrap` dari sisi klien sehingga pencatatan audit dikendalikan 100% oleh server.
+- **`QA-AUD-02`**: Pemindai DLP rekursif pada `auditService.js` (whitelist properti, normalisasi variasi nama kolom PII, serta deteksi regex alamat surel, nomor telepon, NIK/rekening 12–16 digit, dan token/hash rahasia).
+- **`QA-DB-01`**: Batasan `UNIQUE (request_id)` pada tabel `data_consent` untuk menjamin relasi 1:1 antara permintaan akses dan persetujuan.
+- **`QA-DB-02`**: Eksekusi transaksi database atomik (`BEGIN` / `COMMIT` / `ROLLBACK`) pada seluruh proses multi-tabel (keputusan, pencabutan, kedaluwarsa, penghapusan, dan registrasi).
+- **`QA-DB-03`**: Sinkronisasi otomatis status tabel `data_consent` pada proses kedaluwarsa izin maupun pencabutan akses massal saat penghapusan data.
+- **`QA-CFG-01`**: Penghapusan seluruh nilai bawaan password database dari kode sumber (`server/config.js` & `docker-compose.yml`), mewajibkan konfigurasi rahasia melalui `.env`.

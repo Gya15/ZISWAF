@@ -1,18 +1,27 @@
 const fs = require('fs');
 const path = require('path');
 const { Pool } = require('pg');
-const { DATABASE_URL } = require('../config');
+const { readConfig } = require('../config');
 const { createSeedState } = require('./seedData');
 
 let pool = null;
+let poolConnStr = '';
 let pgReady = false;
 let lastProbeFailedAt = 0;
 let pgVersionLabel = 'PostgreSQL (Docker)';
 
 function getPool() {
-  if (!pool) {
+  const cfg = readConfig();
+  if (!cfg.HAS_PG_CREDENTIALS) {
+    return null;
+  }
+  if (!pool || poolConnStr !== cfg.DATABASE_URL) {
+    if (pool) {
+      pool.end().catch(() => {});
+    }
+    poolConnStr = cfg.DATABASE_URL;
     pool = new Pool({
-      connectionString: DATABASE_URL,
+      connectionString: cfg.DATABASE_URL,
       max: 10,
       connectionTimeoutMillis: 2000,
       idleTimeoutMillis: 30000,
@@ -24,15 +33,40 @@ function getPool() {
   return pool;
 }
 
+// DB-02: Helper eksekusi transaksi database atomik (BEGIN / COMMIT / ROLLBACK)
+async function withPgTransaction(workFn) {
+  const p = getPool();
+  if (!p) {
+    throw new Error('Koneksi pool PostgreSQL tidak tersedia.');
+  }
+  const client = await p.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await workFn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 async function ensurePostgresReady(forceProbe = false) {
-  if (pgReady && pool) return true;
+  const cfg = readConfig();
+  if (!cfg.HAS_PG_CREDENTIALS) {
+    pgReady = false;
+    return false;
+  }
+  if (pgReady && pool && poolConnStr === cfg.DATABASE_URL) return true;
   if (!forceProbe && Date.now() - lastProbeFailedAt < 4000) {
     return false;
   }
 
   try {
     const p = getPool();
-    const verRes = await p.query('SELECT current_setting(\'server_version\') AS ver');
+    const verRes = await p.query("SELECT current_setting('server_version') AS ver");
     const ver = verRes.rows[0]?.ver || '16';
     pgVersionLabel = `PostgreSQL ${ver.split(' ')[0]} (Docker)`;
 
@@ -44,7 +78,7 @@ async function ensurePostgresReady(forceProbe = false) {
 
     const countRes = await p.query('SELECT COUNT(*)::int AS cnt FROM users');
     if ((countRes.rows[0]?.cnt || 0) === 0) {
-      await seedPostgresData(p);
+      await seedPostgresData();
     }
 
     pgReady = true;
@@ -56,13 +90,9 @@ async function ensurePostgresReady(forceProbe = false) {
   }
 }
 
-async function seedPostgresData(p = getPool()) {
+async function seedPostgresData() {
   const seed = createSeedState();
-  const client = await p.connect();
-
-  try {
-    await client.query('BEGIN');
-
+  await withPgTransaction(async (client) => {
     await client.query(`
       TRUNCATE TABLE
         sessions,
@@ -192,7 +222,12 @@ async function seedPostgresData(p = getPool()) {
         `INSERT INTO data_consent (
           consent_id, request_id, request_code, user_id, purpose,
           fields_scope, status, granted_at, revoked_at, expires_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+         ON CONFLICT (request_id) DO UPDATE SET
+           status = EXCLUDED.status,
+           granted_at = EXCLUDED.granted_at,
+           revoked_at = EXCLUDED.revoked_at,
+           expires_at = EXCLUDED.expires_at`,
         [
           dc.consent_id,
           dc.request_id,
@@ -235,25 +270,26 @@ async function seedPostgresData(p = getPool()) {
         ]
       );
     }
-
-    await client.query('COMMIT');
-  } catch (err) {
-    await client.query('ROLLBACK');
-    throw err;
-  } finally {
-    client.release();
-  }
+  });
 }
 
 async function closePostgresPool() {
   if (pool) {
     await pool.end().catch(() => {});
     pool = null;
+    poolConnStr = '';
     pgReady = false;
   }
 }
 
 function getPostgresStatus() {
+  const cfg = readConfig();
+  if (!cfg.HAS_PG_CREDENTIALS) {
+    return {
+      connected: false,
+      engine_label: 'In-Memory Fallback (Kredensial PostgreSQL belum diatur di .env)',
+    };
+  }
   return {
     connected: pgReady,
     engine_label: pgReady ? pgVersionLabel : 'In-Memory Fallback (Menunggu Docker PostgreSQL)',
@@ -262,6 +298,7 @@ function getPostgresStatus() {
 
 module.exports = {
   getPool,
+  withPgTransaction,
   ensurePostgresReady,
   seedPostgresData,
   closePostgresPool,

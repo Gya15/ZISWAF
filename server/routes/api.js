@@ -1,10 +1,17 @@
-const { SESSION_TTL_MS, BACKUP_RETENTION_DAYS } = require('../config');
+const { readConfig } = require('../config');
 const repo = require('../db/repository');
 const { hashPassword, verifyPassword, generateSessionToken } = require('../security/password');
-const { requireRole, authenticateSession } = require('../middleware/rbac');
+const {
+  checkLoginAllowed,
+  recordLoginFailure,
+  clearLoginFailures,
+  resetLoginRateLimiter,
+} = require('../security/rateLimiter');
+const { requireRole, authenticateSession, ROLE_SHORT_LABELS } = require('../middleware/rbac');
 
 const VALID_CATEGORIES = ['Zakat', 'Infak', 'Sedekah', 'Wakaf'];
 const VALID_ATTRIBUTES = ['Nomor telepon', 'Alamat surel', 'Kota domisili', 'Nama lengkap'];
+const VALID_ACCOUNT_STATUSES = ['ACTIVE', 'INACTIVE', 'SUSPENDED'];
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
@@ -27,11 +34,12 @@ function readJsonBody(req) {
   });
 }
 
-function sendJson(res, status, payload) {
+function sendJson(res, status, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...extraHeaders,
   });
   res.end(body);
 }
@@ -48,19 +56,68 @@ function parseNominalInput(input) {
 }
 
 async function handleApiRequest(req, res, pathname, searchParams) {
+  const cfg = readConfig();
   const method = req.method.toUpperCase();
 
   try {
-    // POST /api/demo/reset
-    if (method === 'POST' && pathname === '/api/demo/reset') {
-      await repo.resetSimulationData();
+    // ------------------------------------------------------------------------
+    // GET /api/auth/config — Informasi mode publik non-sensitif untuk UI login
+    // ------------------------------------------------------------------------
+    if (method === 'GET' && pathname === '/api/auth/config') {
       return sendJson(res, 200, {
         ok: true,
-        message: 'Data simulasi pada basis data berhasil dikembalikan ke kondisi awal.',
+        demo_mode_enabled: cfg.ENABLE_DEMO_MODE,
+        passwordless_demo_login_enabled: cfg.ALLOW_PASSWORDLESS_DEMO_LOGIN,
       });
     }
 
+    // ------------------------------------------------------------------------
+    // POST /api/demo/reset — SEC-01: Wajib mode pengembangan/demo AKTIF + login peran petugas berwenang
+    // ------------------------------------------------------------------------
+    if (method === 'POST' && pathname === '/api/demo/reset') {
+      if (!cfg.ENABLE_DEMO_MODE) {
+        return sendJson(res, 403, {
+          ok: false,
+          error: 'Fitur reset simulasi dinonaktifkan pada lingkungan ini.',
+        });
+      }
+
+      const guard = await requireRole(
+        req,
+        ['ADMIN_KEUANGAN', 'ADMIN_VERIFIKASI', 'AUDITOR_SYARIAH'],
+        'DEMO-RESET'
+      );
+      if (!guard.ok) {
+        return sendJson(res, guard.status, { ok: false, error: guard.error });
+      }
+
+      const actorId = guard.user.user_id;
+      const actorRole = guard.user.role_id;
+      const actorRoleLabel = ROLE_SHORT_LABELS[actorRole] || guard.user.role_label;
+
+      await repo.resetSimulationData();
+      resetLoginRateLimiter();
+
+      await repo.insertAuditLog({
+        actorId,
+        actorRole,
+        actorRoleLabel,
+        objectRef: 'DEMO-RESET',
+        action: 'Reset data simulasi dijalankan',
+        dataType: 'SYSTEM_MAINTENANCE',
+        decision: 'DIJALANKAN',
+        resultCode: 'RESET_OK',
+      });
+
+      return sendJson(res, 200, {
+        ok: true,
+        message: 'Data simulasi berhasil dikembalikan ke kondisi awal oleh petugas berwenang.',
+      });
+    }
+
+    // ------------------------------------------------------------------------
     // POST /api/auth/register (FR-01)
+    // ------------------------------------------------------------------------
     if (method === 'POST' && pathname === '/api/auth/register') {
       const body = await readJsonBody(req);
       const email = String(body.email || '').trim().toLowerCase();
@@ -106,11 +163,40 @@ async function handleApiRequest(req, res, pathname, searchParams) {
       });
     }
 
-    // POST /api/auth/login (FR-01, FR-02, TC-01)
+    // ------------------------------------------------------------------------
+    // POST /api/auth/login (FR-01, FR-02, TC-01, AUTH-01, AUTH-02, AUTH-03)
+    // ------------------------------------------------------------------------
     if (method === 'POST' && pathname === '/api/auth/login') {
       const body = await readJsonBody(req);
+      const emailInput = String(body.email || '').trim().toLowerCase();
+      const rateKey = emailInput || String(body.demoRole || 'anonymous').toLowerCase();
+
+      // AUTH-03: Pemeriksaan pembatasan percobaan login (brute-force rate limit)
+      const limitCheck = checkLoginAllowed(req, rateKey);
+      if (!limitCheck.allowed) {
+        await repo.insertAuditLog({
+          actorRole: 'ANONYMOUS',
+          actorRoleLabel: 'Anonim',
+          objectRef: 'AUTH-RATELIMIT',
+          action: 'Percobaan login dibatasi',
+          dataType: 'AUTH_SESSION',
+          decision: 'DITOLAK',
+          resultCode: 'RATE_LIMITED_429',
+        });
+        return sendJson(
+          res,
+          429,
+          {
+            ok: false,
+            retry_after_seconds: limitCheck.retryAfterSeconds,
+            error: `Terlalu banyak percobaan masuk gagal. Silakan tunggu ${limitCheck.retryAfterSeconds} detik sebelum mencoba kembali.`,
+          },
+          { 'Retry-After': String(limitCheck.retryAfterSeconds) }
+        );
+      }
 
       if (body.simulateFailure) {
+        recordLoginFailure(req, rateKey);
         await repo.insertAuditLog({
           actorRole: 'ANONYMOUS',
           actorRoleLabel: 'Anonim',
@@ -126,8 +212,27 @@ async function handleApiRequest(req, res, pathname, searchParams) {
         });
       }
 
-      let user = null;
+      // AUTH-01: Tolak login tanpa kata sandi (demoRole) kecuali diaktifkan eksplisit untuk lingkungan pengujian khusus
       if (body.demoRole) {
+        if (!cfg.ALLOW_PASSWORDLESS_DEMO_LOGIN) {
+          await repo.insertAuditLog({
+            actorRole: 'ANONYMOUS',
+            actorRoleLabel: 'Anonim',
+            objectRef: 'AUTH-DEMOROLE',
+            action: 'Login tanpa kata sandi ditolak',
+            dataType: 'AUTH_SESSION',
+            decision: 'DITOLAK',
+            resultCode: 'DEMO_LOGIN_DISABLED',
+          });
+          return sendJson(res, 403, {
+            ok: false,
+            error: 'Login cepat tanpa kata sandi dinonaktifkan. Silakan masuk menggunakan alamat surel dan kata sandi akun.',
+          });
+        }
+      }
+
+      let user = null;
+      if (body.demoRole && cfg.ALLOW_PASSWORDLESS_DEMO_LOGIN) {
         const roleMap = {
           MUZAKKI: 'muzakki@contoh.id',
           ADMIN_KEUANGAN: 'keuangan@amanah.id',
@@ -139,15 +244,15 @@ async function handleApiRequest(req, res, pathname, searchParams) {
           user = await repo.findUserByEmail(targetEmail);
         }
       } else {
-        const email = String(body.email || '').trim().toLowerCase();
         const password = String(body.password || '');
-        const candidate = await repo.findUserByEmail(email);
+        const candidate = emailInput ? await repo.findUserByEmail(emailInput) : null;
         if (candidate && verifyPassword(password, candidate.password_hash)) {
           user = candidate;
         }
       }
 
       if (!user) {
+        recordLoginFailure(req, rateKey);
         await repo.insertAuditLog({
           actorRole: 'ANONYMOUS',
           actorRoleLabel: 'Anonim',
@@ -163,8 +268,29 @@ async function handleApiRequest(req, res, pathname, searchParams) {
         });
       }
 
+      // AUTH-02: Periksa status keaktifan akun sebelum membuat sesi
+      if (user.account_status !== 'ACTIVE') {
+        await repo.insertAuditLog({
+          actorId: user.user_id,
+          actorRole: user.role_id,
+          actorRoleLabel: ROLE_SHORT_LABELS[user.role_id] || user.role_label,
+          targetUserId: user.user_id,
+          objectRef: user.account_code,
+          action: 'Login akun nonaktif ditolak',
+          dataType: 'AUTH_SESSION',
+          decision: 'DITOLAK',
+          resultCode: 'ACCOUNT_INACTIVE',
+        });
+        return sendJson(res, 403, {
+          ok: false,
+          error: 'Akun Anda sedang tidak aktif atau telah dinonaktifkan.',
+        });
+      }
+
+      clearLoginFailures(req, rateKey);
+
       const token = generateSessionToken();
-      await repo.createSession(token, user, SESSION_TTL_MS);
+      await repo.createSession(token, user, cfg.SESSION_TTL_MS);
 
       return sendJson(res, 200, {
         ok: true,
@@ -180,7 +306,9 @@ async function handleApiRequest(req, res, pathname, searchParams) {
       });
     }
 
+    // ------------------------------------------------------------------------
     // POST /api/auth/logout
+    // ------------------------------------------------------------------------
     if (method === 'POST' && pathname === '/api/auth/logout') {
       const auth = await authenticateSession(req);
       if (auth) {
@@ -189,11 +317,13 @@ async function handleApiRequest(req, res, pathname, searchParams) {
       return sendJson(res, 200, { ok: true });
     }
 
+    // ------------------------------------------------------------------------
     // GET /api/auth/me
+    // ------------------------------------------------------------------------
     if (method === 'GET' && pathname === '/api/auth/me') {
       const auth = await authenticateSession(req);
       if (!auth) {
-        return sendJson(res, 401, { ok: false, error: 'Sesi tidak ditemukan.' });
+        return sendJson(res, 401, { ok: false, error: 'Sesi tidak ditemukan atau akun tidak aktif.' });
       }
       return sendJson(res, 200, {
         ok: true,
@@ -208,7 +338,54 @@ async function handleApiRequest(req, res, pathname, searchParams) {
       });
     }
 
+    // ------------------------------------------------------------------------
+    // PATCH /api/users/:code/status — Pengelolaan status akun administratif (FR-25, AUTH-02)
+    // ------------------------------------------------------------------------
+    const statusMatch = pathname.match(/^\/api\/users\/([^/]+)\/status$/);
+    if (method === 'PATCH' && statusMatch) {
+      const guard = await requireRole(req, ['ADMIN_VERIFIKASI'], 'ACCOUNT-STATUS');
+      if (!guard.ok) return sendJson(res, guard.status, { ok: false, error: guard.error });
+
+      const targetCode = decodeURIComponent(statusMatch[1]).toUpperCase();
+      const body = await readJsonBody(req);
+      const nextStatus = String(body.account_status || '').trim().toUpperCase();
+
+      if (!VALID_ACCOUNT_STATUSES.includes(nextStatus)) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: `Status akun harus salah satu dari: ${VALID_ACCOUNT_STATUSES.join(', ')}.`,
+        });
+      }
+
+      const targetUser = await repo.findUserByAccountCode(targetCode);
+      if (!targetUser || targetUser.role_id !== 'MUZAKKI') {
+        return sendJson(res, 404, { ok: false, error: 'Kode akun Muzakki tidak ditemukan.' });
+      }
+
+      const updated = await repo.updateUserAccountStatus(targetCode, nextStatus);
+
+      await repo.insertAuditLog({
+        actorId: guard.user.user_id,
+        actorRole: guard.user.role_id,
+        actorRoleLabel: 'Verifikasi',
+        targetUserId: updated.user_id,
+        objectRef: updated.account_code,
+        action: `Status akun diubah ke ${nextStatus}`,
+        dataType: 'ACCOUNT_STATUS',
+        decision: nextStatus,
+        resultCode: 'STATUS_UPDATED',
+      });
+
+      return sendJson(res, 200, {
+        ok: true,
+        account_code: updated.account_code,
+        account_status: updated.account_status,
+      });
+    }
+
+    // ------------------------------------------------------------------------
     // PUT /api/users/public-key (NFR-02)
+    // ------------------------------------------------------------------------
     if (method === 'PUT' && pathname === '/api/users/public-key') {
       const guard = await requireRole(req, ['MUZAKKI', 'ADMIN_VERIFIKASI'], 'KEY-REGISTRY');
       if (!guard.ok) return sendJson(res, guard.status, { ok: false, error: guard.error });
@@ -232,7 +409,9 @@ async function handleApiRequest(req, res, pathname, searchParams) {
       });
     }
 
+    // ------------------------------------------------------------------------
     // GET /api/users/verifier-public-key
+    // ------------------------------------------------------------------------
     if (method === 'GET' && pathname === '/api/users/verifier-public-key') {
       const guard = await requireRole(req, ['MUZAKKI'], 'KEY-VERIFIER');
       if (!guard.ok) return sendJson(res, guard.status, { ok: false, error: guard.error });
@@ -245,7 +424,9 @@ async function handleApiRequest(req, res, pathname, searchParams) {
       });
     }
 
-    // GET & PUT /api/profile/encrypted (FR-05, FR-10..12, TC-08)
+    // ------------------------------------------------------------------------
+    // GET & PUT /api/profile/encrypted (FR-05, FR-10..12, TC-08, AUD-01)
+    // ------------------------------------------------------------------------
     if (pathname === '/api/profile/encrypted' && (method === 'GET' || method === 'PUT')) {
       const guard = await requireRole(req, ['MUZAKKI'], 'PERSONAL-INFO');
       if (!guard.ok) return sendJson(res, guard.status, { ok: false, error: guard.error });
@@ -260,7 +441,17 @@ async function handleApiRequest(req, res, pathname, searchParams) {
       }
 
       const body = await readJsonBody(req);
-      const forbiddenPlain = ['nama', 'name', 'nik', 'telepon', 'phone', 'alamat', 'kota', 'private_key'];
+      const forbiddenPlain = [
+        'nama',
+        'name',
+        'nik',
+        'telepon',
+        'phone',
+        'alamat',
+        'kota',
+        'private_key',
+        'privateKey',
+      ];
       for (const k of forbiddenPlain) {
         if (k in body) {
           return sendJson(res, 400, {
@@ -277,26 +468,31 @@ async function handleApiRequest(req, res, pathname, searchParams) {
         });
       }
 
+      // AUD-01: Kendali penuh pencatatan audit oleh server (tidak dapat dilewati dari parameter klien seperti silentBootstrap)
+      const previousRecord = await repo.getPersonalInfoByUserId(guard.user.user_id);
+      const wasInitialBootstrap = Boolean(previousRecord && previousRecord.is_bootstrap_synthetic);
       const record = await repo.upsertPersonalInfo(guard.user.user_id, body);
 
-      if (!body.silentBootstrap) {
-        await repo.insertAuditLog({
-          actorId: guard.user.user_id,
-          actorRole: 'MUZAKKI',
-          actorRoleLabel: 'Muzakki',
-          targetUserId: guard.user.user_id,
-          objectRef: guard.user.account_code,
-          action: 'Profil terenkripsi diperbarui',
-          dataType: 'CIPHERTEXT_PROFILE',
-          decision: 'TERSIMPAN',
-          resultCode: 'OK',
-        });
-      }
+      await repo.insertAuditLog({
+        actorId: guard.user.user_id,
+        actorRole: 'MUZAKKI',
+        actorRoleLabel: 'Muzakki',
+        targetUserId: guard.user.user_id,
+        objectRef: guard.user.account_code,
+        action: wasInitialBootstrap
+          ? 'Kunci profil terenkripsi diinisialisasi'
+          : 'Profil terenkripsi diperbarui',
+        dataType: 'CIPHERTEXT_PROFILE',
+        decision: 'TERSIMPAN',
+        resultCode: 'OK',
+      });
 
       return sendJson(res, 200, { ok: true, personal_info: record });
     }
 
+    // ------------------------------------------------------------------------
     // GET & POST /api/transactions (FR-06..09, FR-19, FR-23, TC-03, TC-12)
+    // ------------------------------------------------------------------------
     if (pathname === '/api/transactions' && (method === 'GET' || method === 'POST')) {
       if (method === 'GET') {
         const guard = await requireRole(req, ['MUZAKKI', 'ADMIN_KEUANGAN'], 'TRX-LIST');
@@ -449,7 +645,9 @@ async function handleApiRequest(req, res, pathname, searchParams) {
       });
     }
 
+    // ------------------------------------------------------------------------
     // PATCH /api/transactions/:code
+    // ------------------------------------------------------------------------
     if (method === 'PATCH' && pathname.startsWith('/api/transactions/')) {
       const guard = await requireRole(req, ['ADMIN_KEUANGAN'], 'TRX-UPDATE');
       if (!guard.ok) return sendJson(res, guard.status, { ok: false, error: guard.error });
@@ -513,7 +711,9 @@ async function handleApiRequest(req, res, pathname, searchParams) {
       });
     }
 
+    // ------------------------------------------------------------------------
     // GET /api/muzakki/masked
+    // ------------------------------------------------------------------------
     if (method === 'GET' && pathname === '/api/muzakki/masked') {
       const guard = await requireRole(req, ['ADMIN_VERIFIKASI'], 'MUZAKKI-MASKED');
       if (!guard.ok) return sendJson(res, guard.status, { ok: false, error: guard.error });
@@ -522,7 +722,9 @@ async function handleApiRequest(req, res, pathname, searchParams) {
       return sendJson(res, 200, { ok: true, accounts });
     }
 
+    // ------------------------------------------------------------------------
     // GET & POST /api/access-requests (FR-13, TC-04)
+    // ------------------------------------------------------------------------
     if (pathname === '/api/access-requests' && (method === 'GET' || method === 'POST')) {
       if (method === 'GET') {
         const guard = await requireRole(
@@ -618,7 +820,9 @@ async function handleApiRequest(req, res, pathname, searchParams) {
       });
     }
 
+    // ------------------------------------------------------------------------
     // POST /api/access-requests/:code/decide (FR-14, TC-05, TC-06)
+    // ------------------------------------------------------------------------
     const decideMatch = pathname.match(/^\/api\/access-requests\/([^/]+)\/decide$/);
     if (method === 'POST' && decideMatch) {
       const guard = await requireRole(req, ['MUZAKKI'], 'AKS-DECIDE');
@@ -647,7 +851,10 @@ async function handleApiRequest(req, res, pathname, searchParams) {
           error: 'Pelanggaran Zero-Knowledge: Server menolak nilai atribut plaintext. Kirim paket ciphertext terenkripsi untuk Admin Verifikasi.',
         });
       }
-      if (decision === 'Disetujui' && (!body.relayed_envelope || !body.relayed_envelope.ciphertext || !body.relayed_envelope.nonce)) {
+      if (
+        decision === 'Disetujui' &&
+        (!body.relayed_envelope || !body.relayed_envelope.ciphertext || !body.relayed_envelope.nonce)
+      ) {
         return sendJson(res, 400, {
           ok: false,
           error: 'Persetujuan akses memerlukan paket ciphertext atribut yang dienkripsi di perangkat Muzakki.',
@@ -682,7 +889,9 @@ async function handleApiRequest(req, res, pathname, searchParams) {
       });
     }
 
-    // POST /api/access-requests/:code/revoke (FR-15, TC-07)
+    // ------------------------------------------------------------------------
+    // POST /api/access-requests/:code/revoke (FR-15, TC-07, DB-02)
+    // ------------------------------------------------------------------------
     const revokeMatch = pathname.match(/^\/api\/access-requests\/([^/]+)\/revoke$/);
     if (method === 'POST' && revokeMatch) {
       const guard = await requireRole(req, ['MUZAKKI'], 'AKS-REVOKE');
@@ -724,7 +933,9 @@ async function handleApiRequest(req, res, pathname, searchParams) {
       });
     }
 
+    // ------------------------------------------------------------------------
     // GET /api/access-requests/:code/attribute (FR-16, TC-06, TC-07)
+    // ------------------------------------------------------------------------
     const attrMatch = pathname.match(/^\/api\/access-requests\/([^/]+)\/attribute$/);
     if (method === 'GET' && attrMatch) {
       const guard = await requireRole(req, ['ADMIN_VERIFIKASI'], 'AKS-OPEN-ATTR');
@@ -790,7 +1001,9 @@ async function handleApiRequest(req, res, pathname, searchParams) {
       });
     }
 
+    // ------------------------------------------------------------------------
     // GET /api/privacy/status
+    // ------------------------------------------------------------------------
     if (method === 'GET' && pathname === '/api/privacy/status') {
       const guard = await requireRole(req, ['MUZAKKI'], 'PRIVACY-STATUS');
       if (!guard.ok) return sendJson(res, guard.status, { ok: false, error: guard.error });
@@ -804,7 +1017,9 @@ async function handleApiRequest(req, res, pathname, searchParams) {
       });
     }
 
+    // ------------------------------------------------------------------------
     // POST /api/privacy/export (FR-20, TC-10)
+    // ------------------------------------------------------------------------
     if (method === 'POST' && pathname === '/api/privacy/export') {
       const guard = await requireRole(req, ['MUZAKKI'], 'DATA-EXPORT');
       if (!guard.ok) return sendJson(res, guard.status, { ok: false, error: guard.error });
@@ -812,7 +1027,11 @@ async function handleApiRequest(req, res, pathname, searchParams) {
       const ownCipher = await repo.getPersonalInfoByUserId(guard.user.user_id);
       const allTrx = await repo.getAllTransactionsRaw();
       const ownTrx = allTrx
-        .filter((t) => t.user_id === guard.user.user_id && (t.include_in_muzakki_initial || t.created_via_simulation))
+        .filter(
+          (t) =>
+            t.user_id === guard.user.user_id &&
+            (t.include_in_muzakki_initial || t.created_via_simulation)
+        )
         .map((t) => ({
           reference_code: t.reference_code,
           category: t.category,
@@ -859,14 +1078,16 @@ async function handleApiRequest(req, res, pathname, searchParams) {
       });
     }
 
-    // POST /api/privacy/delete-request (FR-21..22, TC-11)
+    // ------------------------------------------------------------------------
+    // POST /api/privacy/delete-request (FR-21..22, TC-11, DB-03)
+    // ------------------------------------------------------------------------
     if (method === 'POST' && pathname === '/api/privacy/delete-request') {
       const guard = await requireRole(req, ['MUZAKKI'], 'DATA-DELETE');
       if (!guard.ok) return sendJson(res, guard.status, { ok: false, error: guard.error });
 
       await repo.revokeAllUserActiveAccess(guard.user.user_id);
 
-      const retentionNote = `Permintaan penghapusan ditinjau & izin akses aktif dinonaktifkan. Salinan backup mengikuti siklus retensi ${BACKUP_RETENTION_DAYS} hari sebelum terhapus permanen.`;
+      const retentionNote = `Permintaan penghapusan ditinjau & izin akses aktif dinonaktifkan. Salinan backup mengikuti siklus retensi ${cfg.BACKUP_RETENTION_DAYS} hari sebelum terhapus permanen.`;
 
       const delReq = await repo.createDataRequestRecord({
         userId: guard.user.user_id,
@@ -895,7 +1116,9 @@ async function handleApiRequest(req, res, pathname, searchParams) {
       });
     }
 
+    // ------------------------------------------------------------------------
     // GET /api/audit/overview (FR-17..18, TC-09)
+    // ------------------------------------------------------------------------
     if (method === 'GET' && pathname === '/api/audit/overview') {
       const guard = await requireRole(req, ['AUDITOR_SYARIAH'], 'AUDIT-OVERVIEW');
       if (!guard.ok) return sendJson(res, guard.status, { ok: false, error: guard.error });
@@ -940,23 +1163,47 @@ async function handleApiRequest(req, res, pathname, searchParams) {
       });
     }
 
-    // GET /api/crypto/inspect
+    // ------------------------------------------------------------------------
+    // GET /api/crypto/inspect — SEC-02: Dibatasi hanya untuk peran berwenang (MUZAKKI milik sendiri & AUDITOR_SYARIAH)
+    // ------------------------------------------------------------------------
     if (method === 'GET' && pathname === '/api/crypto/inspect') {
+      const guard = await requireRole(req, ['MUZAKKI', 'AUDITOR_SYARIAH'], 'CRYPTO-INSPECT');
+      if (!guard.ok) return sendJson(res, guard.status, { ok: false, error: guard.error });
+
       const storageInfo = await repo.getStorageEngineSummary();
-      const mz024 = await repo.findUserByAccountCode('MZ-024');
-      const cipherRow = mz024 ? await repo.getPersonalInfoByUserId(mz024.user_id) : null;
-      const aks025 = await repo.findAccessRequestByCode('AKS-025');
-      const logs = await repo.listAuditLogs();
+      const isOwnMuzakki = guard.user.role_id === 'MUZAKKI';
+
+      const targetMuzakki = isOwnMuzakki
+        ? guard.user
+        : await repo.findUserByAccountCode('MZ-024');
+      const cipherRow = targetMuzakki
+        ? await repo.getPersonalInfoByUserId(targetMuzakki.user_id)
+        : null;
+
+      const scopedReqs = await repo.listAccessRequests(isOwnMuzakki ? guard.user.user_id : null);
+      const aksTarget =
+        scopedReqs.find((r) => r.request_code === 'AKS-025') || scopedReqs[0] || null;
+
+      const allLogs = await repo.listAuditLogs();
+      const scopedLogs = isOwnMuzakki
+        ? allLogs.filter(
+            (l) =>
+              l.actor_id === guard.user.user_id || l.target_user_id === guard.user.user_id
+          )
+        : allLogs;
 
       return sendJson(res, 200, {
         ok: true,
         zero_knowledge_proof: {
+          viewer_role: guard.user.role_label,
+          viewer_account_code: guard.user.account_code,
           storage_engine: storageInfo.engine_label,
           postgres_connected: storageInfo.connected,
           server_stores_private_key: false,
+          private_key_storage_mechanism: 'IndexedDB Non-Extractable CryptoKey',
           personal_info_row: cipherRow
             ? {
-                account_code: 'MZ-024',
+                account_code: targetMuzakki.account_code,
                 key_version: cipherRow.key_version,
                 nonce_b64: cipherRow.nonce,
                 auth_tag_b64: cipherRow.auth_tag,
@@ -965,22 +1212,22 @@ async function handleApiRequest(req, res, pathname, searchParams) {
                 is_live_webcrypto: !cipherRow.is_bootstrap_synthetic,
               }
             : null,
-          aks025_relay: aks025
+          aks025_relay: aksTarget
             ? {
-                request_code: aks025.request_code,
-                status: aks025.status,
-                requested_fields: aks025.requested_fields,
-                has_relayed_ciphertext: Boolean(aks025.relayed_ciphertext),
-                relayed_ciphertext_preview: aks025.relayed_ciphertext
-                  ? `${aks025.relayed_ciphertext.slice(0, 38)}...`
+                request_code: aksTarget.request_code,
+                status: aksTarget.status,
+                requested_fields: aksTarget.requested_fields,
+                has_relayed_ciphertext: Boolean(aksTarget.relayed_ciphertext),
+                relayed_ciphertext_preview: aksTarget.relayed_ciphertext
+                  ? `${aksTarget.relayed_ciphertext.slice(0, 38)}...`
                   : null,
               }
             : null,
-          latest_audit_log: logs[0]
+          latest_audit_log: scopedLogs[0]
             ? {
-                event_code: logs[0].event_code,
-                action: logs[0].action,
-                display_ref: logs[0].display_ref,
+                event_code: scopedLogs[0].event_code,
+                action: scopedLogs[0].action,
+                display_ref: scopedLogs[0].display_ref,
                 contains_plaintext_pii: false,
               }
             : null,

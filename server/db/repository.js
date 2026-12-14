@@ -1,8 +1,18 @@
 const crypto = require('crypto');
-const { DB_MODE, KEY_VERSION } = require('../config');
+const { readConfig } = require('../config');
 const { getStore, resetStore, maskEmail, buildInitialCipherEnvelope } = require('./store');
-const { getPool, ensurePostgresReady, seedPostgresData, getPostgresStatus } = require('./postgres');
-const { assertNoPlaintextIdentity, formatWibDisplay, recordAuditEvent } = require('../services/auditService');
+const {
+  getPool,
+  withPgTransaction,
+  ensurePostgresReady,
+  seedPostgresData,
+  getPostgresStatus,
+} = require('./postgres');
+const {
+  assertNoPlaintextIdentity,
+  formatWibDisplay,
+  recordAuditEvent,
+} = require('../services/auditService');
 
 const AGGREGATE_BASELINE = {
   Zakat: { amount: 82500000, count: 88 },
@@ -13,8 +23,16 @@ const AGGREGATE_BASELINE = {
 };
 
 async function usePg() {
+  const cfg = readConfig();
+  if ((cfg.isProduction || cfg.DB_MODE === 'postgres') && !cfg.HAS_PG_CREDENTIALS) {
+    const err = new Error(
+      'Konfigurasi keamanan (CFG-01): Kredensial PostgreSQL wajib diatur pada variabel lingkungan (.env).'
+    );
+    err.statusCode = 503;
+    throw err;
+  }
   const ready = await ensurePostgresReady(false);
-  if (!ready && DB_MODE === 'postgres') {
+  if (!ready && cfg.DB_MODE === 'postgres') {
     const err = new Error(
       'Basis data PostgreSQL (Docker) belum aktif. Jalankan "docker compose up -d" terlebih dahulu (NFR-08).'
     );
@@ -25,7 +43,7 @@ async function usePg() {
 }
 
 // ============================================================================
-// AUDIT LOGGING (SQL & Fallback)
+// AUDIT LOGGING (SQL & Fallback — AUD-01 & AUD-02)
 // ============================================================================
 async function insertAuditLog(params) {
   assertNoPlaintextIdentity(params);
@@ -85,7 +103,7 @@ async function resetSimulationData() {
 }
 
 // ============================================================================
-// USERS & SESSIONS
+// USERS, ACCOUNT STATUS (AUTH-02), & SESSIONS
 // ============================================================================
 async function findUserByEmail(email) {
   if (await usePg()) {
@@ -106,12 +124,43 @@ async function findUserByAccountCode(accountCode) {
   return getStore().users.find((u) => u.account_code === accountCode) || null;
 }
 
-async function createMuzakkiAccount({ email, passwordHash, publicKey, encryptedProfile }) {
+async function updateUserAccountStatus(accountCode, newStatus) {
   if (await usePg()) {
-    const pool = getPool();
+    return withPgTransaction(async (client) => {
+      const { rows } = await client.query(
+        `UPDATE users SET account_status = $1 WHERE account_code = $2 RETURNING *`,
+        [newStatus, accountCode]
+      );
+      if (!rows[0]) return null;
+      if (newStatus !== 'ACTIVE') {
+        await client.query('DELETE FROM sessions WHERE user_id = $1', [rows[0].user_id]);
+      }
+      return rows[0];
+    });
+  }
+
+  const store = getStore();
+  const user = store.users.find((u) => u.account_code === accountCode);
+  if (!user) return null;
+  user.account_status = newStatus;
+  if (newStatus !== 'ACTIVE') {
+    for (const [tok, sess] of store.sessions.entries()) {
+      if (sess.userId === user.user_id) {
+        store.sessions.delete(tok);
+      }
+    }
+  }
+  return user;
+}
+
+async function createMuzakkiAccount({ email, passwordHash, publicKey, encryptedProfile }) {
+  const cfg = readConfig();
+  if (await usePg()) {
     let existing = await findUserByEmail(email);
-    if (!existing) {
-      const maxRes = await pool.query(
+    if (existing) return existing;
+
+    return withPgTransaction(async (client) => {
+      const maxRes = await client.query(
         `SELECT COALESCE(MAX(SUBSTRING(account_code FROM 4)::int), 105) AS max_num
          FROM users WHERE account_code ~ '^MZ-[0-9]+$'`
       );
@@ -119,7 +168,7 @@ async function createMuzakkiAccount({ email, passwordHash, publicKey, encryptedP
       const code = `MZ-${String(nextNum).padStart(3, '0')}`;
       const userId = crypto.randomUUID();
 
-      const userRes = await pool.query(
+      const userRes = await client.query(
         `INSERT INTO users (
           user_id, account_code, username, email, masked_email,
           password_hash, role_id, role_label, public_key, account_status
@@ -135,7 +184,7 @@ async function createMuzakkiAccount({ email, passwordHash, publicKey, encryptedP
           publicKey || null,
         ]
       );
-      existing = userRes.rows[0];
+      const createdUser = userRes.rows[0];
 
       const env =
         encryptedProfile && encryptedProfile.encrypted_payload
@@ -145,19 +194,19 @@ async function createMuzakkiAccount({ email, passwordHash, publicKey, encryptedP
               nonce: String(encryptedProfile.nonce),
               auth_tag: String(encryptedProfile.auth_tag),
               encrypted_session_key: String(encryptedProfile.encrypted_session_key),
-              key_version: String(encryptedProfile.key_version || KEY_VERSION),
+              key_version: String(encryptedProfile.key_version || cfg.KEY_VERSION),
               is_bootstrap_synthetic: false,
             }
           : buildInitialCipherEnvelope();
 
-      await pool.query(
+      await client.query(
         `INSERT INTO personal_info (
           info_id, user_id, encrypted_payload, nonce, auth_tag,
           encrypted_session_key, key_version, is_bootstrap_synthetic
         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
         [
           env.info_id,
-          existing.user_id,
+          createdUser.user_id,
           env.encrypted_payload,
           env.nonce,
           env.auth_tag,
@@ -166,8 +215,9 @@ async function createMuzakkiAccount({ email, passwordHash, publicKey, encryptedP
           Boolean(env.is_bootstrap_synthetic),
         ]
       );
-    }
-    return existing;
+
+      return createdUser;
+    });
   }
 
   const store = getStore();
@@ -199,7 +249,7 @@ async function createMuzakkiAccount({ email, passwordHash, publicKey, encryptedP
             nonce: String(encryptedProfile.nonce),
             auth_tag: String(encryptedProfile.auth_tag),
             encrypted_session_key: String(encryptedProfile.encrypted_session_key),
-            key_version: String(encryptedProfile.key_version || KEY_VERSION),
+            key_version: String(encryptedProfile.key_version || cfg.KEY_VERSION),
             is_bootstrap_synthetic: false,
             updated_at: new Date().toISOString(),
           }
@@ -241,7 +291,11 @@ async function getSessionUser(token) {
       [token]
     );
     if (!rows[0]) return null;
-    if (new Date(rows[0].expires_at).getTime() <= Date.now()) {
+    // AUTH-02: Pastikan sesi belum kedaluwarsa DAN status akun masih ACTIVE
+    if (
+      new Date(rows[0].expires_at).getTime() <= Date.now() ||
+      rows[0].account_status !== 'ACTIVE'
+    ) {
       await pool.query('DELETE FROM sessions WHERE token = $1', [token]);
       return null;
     }
@@ -256,7 +310,10 @@ async function getSessionUser(token) {
     return null;
   }
   const user = store.users.find((u) => u.user_id === session.userId);
-  if (!user) return null;
+  if (!user || user.account_status !== 'ACTIVE') {
+    store.sessions.delete(token);
+    return null;
+  }
   return { token, user };
 }
 
@@ -300,10 +357,11 @@ async function listMaskedMuzakkiAccounts() {
     return rows.map((u) => ({
       account_code: u.account_code,
       masked_email: u.masked_email,
+      account_status: u.account_status,
       status_label:
         u.account_status === 'ACTIVE'
           ? 'Aktif · Data pribadi terkunci'
-          : 'Penghapusan diajukan · Terkunci',
+          : 'Nonaktif · Data pribadi terkunci',
     }));
   }
   return getStore()
@@ -311,10 +369,11 @@ async function listMaskedMuzakkiAccounts() {
     .map((u) => ({
       account_code: u.account_code,
       masked_email: u.masked_email,
+      account_status: u.account_status,
       status_label:
         u.account_status === 'ACTIVE'
           ? 'Aktif · Data pribadi terkunci'
-          : 'Penghapusan diajukan · Terkunci',
+          : 'Nonaktif · Data pribadi terkunci',
     }));
 }
 
@@ -333,6 +392,7 @@ async function getPersonalInfoByUserId(userId) {
 }
 
 async function upsertPersonalInfo(userId, envelope) {
+  const cfg = readConfig();
   if (await usePg()) {
     const { rows } = await getPool().query(
       `INSERT INTO personal_info (
@@ -355,7 +415,7 @@ async function upsertPersonalInfo(userId, envelope) {
         String(envelope.nonce),
         String(envelope.auth_tag),
         String(envelope.encrypted_session_key),
-        String(envelope.key_version || KEY_VERSION),
+        String(envelope.key_version || cfg.KEY_VERSION),
       ]
     );
     return rows[0];
@@ -371,7 +431,7 @@ async function upsertPersonalInfo(userId, envelope) {
   record.nonce = String(envelope.nonce);
   record.auth_tag = String(envelope.auth_tag);
   record.encrypted_session_key = String(envelope.encrypted_session_key);
-  record.key_version = String(envelope.key_version || KEY_VERSION);
+  record.key_version = String(envelope.key_version || cfg.KEY_VERSION);
   record.is_bootstrap_synthetic = false;
   record.updated_at = new Date().toISOString();
   return record;
@@ -534,28 +594,69 @@ async function updateTransactionByCode(refCode, updates) {
 }
 
 // ============================================================================
-// ACCESS REQUESTS & CONSENT
+// ACCESS REQUESTS & DATA CONSENT (DB-01, DB-02, DB-03)
 // ============================================================================
+function upsertMemoryDataConsent(store, record) {
+  const existingIdx = store.data_consent.findIndex((c) => c.request_id === record.request_id);
+  if (existingIdx !== -1) {
+    store.data_consent[existingIdx] = {
+      ...store.data_consent[existingIdx],
+      ...record,
+    };
+    return store.data_consent[existingIdx];
+  }
+  const created = {
+    consent_id: crypto.randomUUID(),
+    ...record,
+  };
+  store.data_consent.unshift(created);
+  return created;
+}
+
 async function refreshExpiredRequestsSqlOrMem() {
   if (await usePg()) {
-    await getPool().query(
-      `UPDATE access_requests
-       SET status = 'Kedaluwarsa',
-           relayed_ciphertext = NULL,
-           relayed_nonce = NULL,
-           relayed_auth_tag = NULL,
-           relayed_wrapped_key = NULL
-       WHERE status IN ('Menunggu', 'Disetujui') AND expires_at <= NOW()`
-    );
+    // DB-02 & DB-03: Pembaruan kedaluwarsa pada access_requests DAN data_consent dalam 1 transaksi atomik
+    await withPgTransaction(async (client) => {
+      await client.query(
+        `UPDATE access_requests
+         SET status = 'Kedaluwarsa',
+             relayed_ciphertext = NULL,
+             relayed_nonce = NULL,
+             relayed_auth_tag = NULL,
+             relayed_wrapped_key = NULL
+         WHERE status IN ('Menunggu', 'Disetujui') AND expires_at <= NOW()`
+      );
+
+      await client.query(
+        `UPDATE data_consent
+         SET status = 'Kedaluwarsa'
+         WHERE status IN ('Menunggu', 'Disetujui') AND expires_at <= NOW()`
+      );
+    });
     return;
   }
-  for (const r of getStore().access_requests) {
-    if (['Menunggu', 'Disetujui'].includes(r.status) && new Date(r.expires_at).getTime() <= Date.now()) {
+
+  const store = getStore();
+  const nowMs = Date.now();
+  const expiredReqIds = new Set();
+
+  for (const r of store.access_requests) {
+    if (['Menunggu', 'Disetujui'].includes(r.status) && new Date(r.expires_at).getTime() <= nowMs) {
       r.status = 'Kedaluwarsa';
       r.relayed_ciphertext = null;
       r.relayed_nonce = null;
       r.relayed_auth_tag = null;
       r.relayed_wrapped_key = null;
+      expiredReqIds.add(r.request_id);
+    }
+  }
+
+  for (const c of store.data_consent) {
+    if (
+      ['Menunggu', 'Disetujui'].includes(c.status) &&
+      (expiredReqIds.has(c.request_id) || new Date(c.expires_at).getTime() <= nowMs)
+    ) {
+      c.status = 'Kedaluwarsa';
     }
   }
 }
@@ -574,6 +675,19 @@ async function listAccessRequests(userFilterId = null) {
   }
   const list = getStore().access_requests;
   return userFilterId ? list.filter((r) => r.user_id === userFilterId) : list;
+}
+
+async function listDataConsents(userFilterId = null) {
+  await refreshExpiredRequestsSqlOrMem();
+  if (await usePg()) {
+    const pool = getPool();
+    const { rows } = userFilterId
+      ? await pool.query('SELECT * FROM data_consent WHERE user_id = $1', [userFilterId])
+      : await pool.query('SELECT * FROM data_consent');
+    return rows;
+  }
+  const list = getStore().data_consent;
+  return userFilterId ? list.filter((c) => c.user_id === userFilterId) : list;
 }
 
 async function findAccessRequestByCode(requestCode) {
@@ -595,66 +709,112 @@ async function submitAccessRequest({
   purpose,
   expiresLabel,
   durationDays,
+  expiresAtIso,
   reuseDemoCase,
   createNew,
 }) {
   if (await usePg()) {
-    const pool = getPool();
-    if (!createNew && reuseDemoCase !== false && targetUser.account_code === 'MZ-024') {
-      const check025 = await pool.query(
-        `SELECT * FROM access_requests WHERE request_code = 'AKS-025' LIMIT 1`
-      );
-      if (check025.rows[0]) {
-        const { rows } = await pool.query(
-          `UPDATE access_requests
-           SET requested_fields = $1,
-               purpose = $2,
-               status = 'Menunggu',
-               relayed_ciphertext = NULL,
-               relayed_nonce = NULL,
-               relayed_auth_tag = NULL,
-               relayed_wrapped_key = NULL,
-               requested_at = NOW(),
-               decided_at = NULL,
-               expires_at = '2099-12-15T10:00:00.000Z',
-               display_expires_short = 'Hingga 15 Des 2026',
-               display_expires_full = $3
-           WHERE request_code = 'AKS-025'
-           RETURNING *`,
-          [requestedField, purpose, expiresLabel]
+    return withPgTransaction(async (client) => {
+      if (!createNew && reuseDemoCase !== false && targetUser.account_code === 'MZ-024') {
+        const check025 = await client.query(
+          `SELECT * FROM access_requests WHERE request_code = 'AKS-025' LIMIT 1`
         );
-        return rows[0];
+        if (check025.rows[0]) {
+          const nextExp = expiresAtIso || '2099-12-15T10:00:00.000Z';
+          const { rows } = await client.query(
+            `UPDATE access_requests
+             SET requested_fields = $1,
+                 purpose = $2,
+                 status = 'Menunggu',
+                 relayed_ciphertext = NULL,
+                 relayed_nonce = NULL,
+                 relayed_auth_tag = NULL,
+                 relayed_wrapped_key = NULL,
+                 requested_at = NOW(),
+                 decided_at = NULL,
+                 expires_at = $3,
+                 display_expires_short = 'Hingga 15 Des 2026',
+                 display_expires_full = $4
+             WHERE request_code = 'AKS-025'
+             RETURNING *`,
+            [requestedField, purpose, nextExp, expiresLabel]
+          );
+          await client.query(
+            `INSERT INTO data_consent (
+               consent_id, request_id, request_code, user_id, purpose,
+               fields_scope, status, granted_at, revoked_at, expires_at
+             ) VALUES ($1,$2,'AKS-025',$3,$4,$5,'Menunggu',NULL,NULL,$6)
+             ON CONFLICT (request_id) DO UPDATE SET
+               purpose = EXCLUDED.purpose,
+               fields_scope = EXCLUDED.fields_scope,
+               status = 'Menunggu',
+               granted_at = NULL,
+               revoked_at = NULL,
+               expires_at = EXCLUDED.expires_at`,
+            [
+              crypto.randomUUID(),
+              rows[0].request_id,
+              targetUser.user_id,
+              purpose,
+              requestedField,
+              nextExp,
+            ]
+          );
+          return rows[0];
+        }
       }
-    }
 
-    const maxRes = await pool.query(
-      `SELECT COALESCE(MAX(SUBSTRING(request_code FROM 5)::int), 25) AS max_num
-       FROM access_requests WHERE request_code ~ '^AKS-[0-9]+$'`
-    );
-    const code = `AKS-${String((maxRes.rows[0]?.max_num || 25) + 1).padStart(3, '0')}`;
-    const days = Math.min(Math.max(Number(durationDays || 7), 1), 7);
-    const expDate = new Date(Date.now() + days * 24 * 3600 * 1000);
+      const maxRes = await client.query(
+        `SELECT COALESCE(MAX(SUBSTRING(request_code FROM 5)::int), 25) AS max_num
+         FROM access_requests WHERE request_code ~ '^AKS-[0-9]+$'`
+      );
+      const code = `AKS-${String((maxRes.rows[0]?.max_num || 25) + 1).padStart(3, '0')}`;
+      const days = Math.min(Math.max(Number(durationDays || 7), 1), 7);
+      const expIso = expiresAtIso || new Date(Date.now() + days * 24 * 3600 * 1000).toISOString();
 
-    const { rows } = await pool.query(
-      `INSERT INTO access_requests (
-        request_id, request_code, admin_id, admin_role_label, requester_short,
-        user_id, account_code, requested_fields, purpose, status,
-        requested_at, expires_at, display_expires_short, display_expires_full
-      ) VALUES ($1,$2,$3,'Admin Verifikasi','Verifikasi',$4,$5,$6,$7,'Menunggu',NOW(),$8,'Hingga 15 Des 2026',$9)
-      RETURNING *`,
-      [
-        crypto.randomUUID(),
-        code,
-        adminUser.user_id,
-        targetUser.user_id,
-        targetUser.account_code,
-        requestedField,
-        purpose,
-        expDate.toISOString(),
-        expiresLabel,
-      ]
-    );
-    return rows[0];
+      const { rows } = await client.query(
+        `INSERT INTO access_requests (
+          request_id, request_code, admin_id, admin_role_label, requester_short,
+          user_id, account_code, requested_fields, purpose, status,
+          requested_at, expires_at, display_expires_short, display_expires_full
+        ) VALUES ($1,$2,$3,'Admin Verifikasi','Verifikasi',$4,$5,$6,$7,'Menunggu',NOW(),$8,'Hingga 15 Des 2026',$9)
+        RETURNING *`,
+        [
+          crypto.randomUUID(),
+          code,
+          adminUser.user_id,
+          targetUser.user_id,
+          targetUser.account_code,
+          requestedField,
+          purpose,
+          expIso,
+          expiresLabel,
+        ]
+      );
+
+      await client.query(
+        `INSERT INTO data_consent (
+          consent_id, request_id, request_code, user_id, purpose,
+          fields_scope, status, granted_at, revoked_at, expires_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,'Menunggu',NULL,NULL,$7)
+        ON CONFLICT (request_id) DO UPDATE SET
+          status = 'Menunggu',
+          granted_at = NULL,
+          revoked_at = NULL,
+          expires_at = EXCLUDED.expires_at`,
+        [
+          crypto.randomUUID(),
+          rows[0].request_id,
+          code,
+          targetUser.user_id,
+          purpose,
+          requestedField,
+          expIso,
+        ]
+      );
+
+      return rows[0];
+    });
   }
 
   const store = getStore();
@@ -665,6 +825,7 @@ async function submitAccessRequest({
       targetUser.account_code === 'MZ-024'
   );
   if (targetReq && createNew !== true) {
+    const nextExp = expiresAtIso || '2099-12-15T10:00:00.000Z';
     targetReq.requested_fields = requestedField;
     targetReq.purpose = purpose;
     targetReq.status = 'Menunggu';
@@ -674,15 +835,26 @@ async function submitAccessRequest({
     targetReq.relayed_wrapped_key = null;
     targetReq.requested_at = new Date().toISOString();
     targetReq.decided_at = null;
-    targetReq.expires_at = '2099-12-15T10:00:00.000Z';
+    targetReq.expires_at = nextExp;
     targetReq.display_expires_short = 'Hingga 15 Des 2026';
     targetReq.display_expires_full = expiresLabel;
+    upsertMemoryDataConsent(store, {
+      request_id: targetReq.request_id,
+      request_code: targetReq.request_code,
+      user_id: targetUser.user_id,
+      purpose,
+      fields_scope: requestedField,
+      status: 'Menunggu',
+      granted_at: null,
+      revoked_at: null,
+      expires_at: nextExp,
+    });
     return targetReq;
   }
 
   const code = `AKS-${String(store.nextReqNumber++).padStart(3, '0')}`;
   const days = Math.min(Math.max(Number(durationDays || 7), 1), 7);
-  const expDate = new Date(Date.now() + days * 24 * 3600 * 1000);
+  const expIso = expiresAtIso || new Date(Date.now() + days * 24 * 3600 * 1000).toISOString();
   targetReq = {
     request_id: crypto.randomUUID(),
     request_code: code,
@@ -701,61 +873,81 @@ async function submitAccessRequest({
     relayed_mode: null,
     requested_at: new Date().toISOString(),
     decided_at: null,
-    expires_at: expDate.toISOString(),
+    expires_at: expIso,
     display_expires_short: 'Hingga 15 Des 2026',
     display_expires_full: expiresLabel,
   };
   store.access_requests.unshift(targetReq);
+  upsertMemoryDataConsent(store, {
+    request_id: targetReq.request_id,
+    request_code: targetReq.request_code,
+    user_id: targetUser.user_id,
+    purpose,
+    fields_scope: requestedField,
+    status: 'Menunggu',
+    granted_at: null,
+    revoked_at: null,
+    expires_at: expIso,
+  });
   return targetReq;
 }
 
 async function saveAccessDecision({ reqItem, userId, decision, relayedEnvelope }) {
   const decidedAt = new Date().toISOString();
   if (await usePg()) {
-    const pool = getPool();
-    const { rows } = await pool.query(
-      `UPDATE access_requests
-       SET status = $1,
-           decided_at = $2,
-           relayed_ciphertext = $3,
-           relayed_nonce = $4,
-           relayed_auth_tag = $5,
-           relayed_wrapped_key = $6,
-           relayed_mode = $7
-       WHERE request_code = $8
-       RETURNING *`,
-      [
-        decision,
-        decidedAt,
-        decision === 'Disetujui' ? String(relayedEnvelope.ciphertext) : null,
-        decision === 'Disetujui' ? String(relayedEnvelope.nonce) : null,
-        decision === 'Disetujui' ? String(relayedEnvelope.auth_tag || '') : null,
-        decision === 'Disetujui' ? String(relayedEnvelope.wrapped_key || '') : null,
-        decision === 'Disetujui' ? String(relayedEnvelope.mode || 'RSA-OAEP+AES-256-GCM') : null,
-        reqItem.request_code,
-      ]
-    );
+    // DB-01 & DB-02: Satu transaksi atomik dengan relasi 1:1 UNIQUE(request_id)
+    return withPgTransaction(async (client) => {
+      const { rows } = await client.query(
+        `UPDATE access_requests
+         SET status = $1,
+             decided_at = $2,
+             relayed_ciphertext = $3,
+             relayed_nonce = $4,
+             relayed_auth_tag = $5,
+             relayed_wrapped_key = $6,
+             relayed_mode = $7
+         WHERE request_code = $8
+         RETURNING *`,
+        [
+          decision,
+          decidedAt,
+          decision === 'Disetujui' ? String(relayedEnvelope.ciphertext) : null,
+          decision === 'Disetujui' ? String(relayedEnvelope.nonce) : null,
+          decision === 'Disetujui' ? String(relayedEnvelope.auth_tag || '') : null,
+          decision === 'Disetujui' ? String(relayedEnvelope.wrapped_key || '') : null,
+          decision === 'Disetujui' ? String(relayedEnvelope.mode || 'RSA-OAEP+AES-256-GCM') : null,
+          reqItem.request_code,
+        ]
+      );
 
-    await pool.query(
-      `INSERT INTO data_consent (
-        consent_id, request_id, request_code, user_id, purpose,
-        fields_scope, status, granted_at, revoked_at, expires_at
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL,$9)`,
-      [
-        crypto.randomUUID(),
-        reqItem.request_id,
-        reqItem.request_code,
-        userId,
-        reqItem.purpose,
-        reqItem.requested_fields,
-        decision,
-        decision === 'Disetujui' ? decidedAt : null,
-        reqItem.expires_at,
-      ]
-    );
-    return rows[0];
+      await client.query(
+        `INSERT INTO data_consent (
+          consent_id, request_id, request_code, user_id, purpose,
+          fields_scope, status, granted_at, revoked_at, expires_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL,$9)
+        ON CONFLICT (request_id) DO UPDATE SET
+          status = EXCLUDED.status,
+          granted_at = EXCLUDED.granted_at,
+          revoked_at = NULL,
+          expires_at = EXCLUDED.expires_at`,
+        [
+          crypto.randomUUID(),
+          reqItem.request_id,
+          reqItem.request_code,
+          userId,
+          reqItem.purpose,
+          reqItem.requested_fields,
+          decision,
+          decision === 'Disetujui' ? decidedAt : null,
+          reqItem.expires_at,
+        ]
+      );
+
+      return rows[0];
+    });
   }
 
+  const store = getStore();
   reqItem.status = decision;
   reqItem.decided_at = decidedAt;
   if (decision === 'Disetujui') {
@@ -770,8 +962,7 @@ async function saveAccessDecision({ reqItem, userId, decision, relayedEnvelope }
     reqItem.relayed_auth_tag = null;
     reqItem.relayed_wrapped_key = null;
   }
-  getStore().data_consent.unshift({
-    consent_id: crypto.randomUUID(),
+  upsertMemoryDataConsent(store, {
     request_id: reqItem.request_id,
     request_code: reqItem.request_code,
     user_id: userId,
@@ -785,42 +976,91 @@ async function saveAccessDecision({ reqItem, userId, decision, relayedEnvelope }
   return reqItem;
 }
 
-async function revokeActiveConsent(reqItem) {
+async function revokeActiveConsent(reqItem, options = {}) {
+  const revokedAtIso = new Date().toISOString();
   if (await usePg()) {
-    const pool = getPool();
-    const { rows } = await pool.query(
-      `UPDATE access_requests
-       SET status = 'Dicabut',
-           relayed_ciphertext = NULL,
-           relayed_nonce = NULL,
-           relayed_auth_tag = NULL,
-           relayed_wrapped_key = NULL
-       WHERE request_code = $1
-       RETURNING *`,
-      [reqItem.request_code]
-    );
-    await pool.query(
-      `UPDATE data_consent SET status = 'Dicabut', revoked_at = NOW() WHERE request_id = $1`,
-      [reqItem.request_id]
-    );
-    return rows[0];
+    // DB-02: Transaksi atomik pencabutan persetujuan pada kedua tabel (rollback jika gagal)
+    return withPgTransaction(async (client) => {
+      const { rows } = await client.query(
+        `UPDATE access_requests
+         SET status = 'Dicabut',
+             relayed_ciphertext = NULL,
+             relayed_nonce = NULL,
+             relayed_auth_tag = NULL,
+             relayed_wrapped_key = NULL
+         WHERE request_code = $1
+         RETURNING *`,
+        [reqItem.request_code]
+      );
+
+      if (options.simulateMidTransactionError) {
+        throw new Error('Simulasi kegagalan di tengah transaksi pencabutan.');
+      }
+
+      await client.query(
+        `INSERT INTO data_consent (
+           consent_id, request_id, request_code, user_id, purpose,
+           fields_scope, status, granted_at, revoked_at, expires_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,'Dicabut',$7,$8,$9)
+         ON CONFLICT (request_id) DO UPDATE SET
+           status = 'Dicabut',
+           revoked_at = EXCLUDED.revoked_at`,
+        [
+          crypto.randomUUID(),
+          reqItem.request_id,
+          reqItem.request_code,
+          reqItem.user_id,
+          reqItem.purpose,
+          reqItem.requested_fields,
+          reqItem.decided_at,
+          revokedAtIso,
+          reqItem.expires_at,
+        ]
+      );
+
+      return rows[0];
+    });
   }
 
-  reqItem.status = 'Dicabut';
-  reqItem.relayed_ciphertext = null;
-  reqItem.relayed_nonce = null;
-  reqItem.relayed_auth_tag = null;
-  reqItem.relayed_wrapped_key = null;
-  const consent = getStore().data_consent.find((c) => c.request_id === reqItem.request_id);
-  if (consent) {
-    consent.status = 'Dicabut';
-    consent.revoked_at = new Date().toISOString();
+  // Fallback in-memory juga menerapkan rollback snapshot atomik jika terjadi kegagalan
+  const store = getStore();
+  const prevReqSnapshot = { ...reqItem };
+  const existingConsent = store.data_consent.find((c) => c.request_id === reqItem.request_id);
+  const prevConsentSnapshot = existingConsent ? { ...existingConsent } : null;
+
+  try {
+    reqItem.status = 'Dicabut';
+    reqItem.relayed_ciphertext = null;
+    reqItem.relayed_nonce = null;
+    reqItem.relayed_auth_tag = null;
+    reqItem.relayed_wrapped_key = null;
+
+    if (options.simulateMidTransactionError) {
+      throw new Error('Simulasi kegagalan di tengah transaksi pencabutan.');
+    }
+
+    upsertMemoryDataConsent(store, {
+      request_id: reqItem.request_id,
+      request_code: reqItem.request_code,
+      user_id: reqItem.user_id,
+      purpose: reqItem.purpose,
+      fields_scope: reqItem.requested_fields,
+      status: 'Dicabut',
+      revoked_at: revokedAtIso,
+      expires_at: reqItem.expires_at,
+    });
+    return reqItem;
+  } catch (err) {
+    Object.assign(reqItem, prevReqSnapshot);
+    if (prevConsentSnapshot && existingConsent) {
+      Object.assign(existingConsent, prevConsentSnapshot);
+    }
+    throw err;
   }
-  return reqItem;
 }
 
 // ============================================================================
-// PRIVACY: EXPORT & DELETION REQUESTS + AUDIT OVERVIEW
+// PRIVACY: EXPORT & DELETION REQUESTS + AUDIT OVERVIEW (DB-02 & DB-03)
 // ============================================================================
 async function getPrivacyStatusForUser(userId) {
   if (await usePg()) {
@@ -840,12 +1080,20 @@ async function getPrivacyStatusForUser(userId) {
   }
   const store = getStore();
   return {
-    latestDelete: store.data_requests.find((d) => d.user_id === userId && d.request_type === 'DELETE') || null,
-    latestExport: store.data_requests.find((d) => d.user_id === userId && d.request_type === 'EXPORT') || null,
+    latestDelete:
+      store.data_requests.find((d) => d.user_id === userId && d.request_type === 'DELETE') || null,
+    latestExport:
+      store.data_requests.find((d) => d.user_id === userId && d.request_type === 'EXPORT') || null,
   };
 }
 
-async function createDataRequestRecord({ userId, requestType, status, processedAt, retentionNote }) {
+async function createDataRequestRecord({
+  userId,
+  requestType,
+  status,
+  processedAt,
+  retentionNote,
+}) {
   const prefix = requestType === 'EXPORT' ? 'EXP' : 'DEL';
   if (await usePg()) {
     const pool = getPool();
@@ -877,26 +1125,78 @@ async function createDataRequestRecord({ userId, requestType, status, processedA
 }
 
 async function revokeAllUserActiveAccess(userId) {
+  const nowIso = new Date().toISOString();
   if (await usePg()) {
-    await getPool().query(
-      `UPDATE access_requests
-       SET status = 'Dicabut',
-           relayed_ciphertext = NULL,
-           relayed_nonce = NULL,
-           relayed_auth_tag = NULL,
-           relayed_wrapped_key = NULL
-       WHERE user_id = $1 AND status IN ('Menunggu', 'Disetujui')`,
-      [userId]
-    );
+    // DB-02 & DB-03: Cabut massal access_requests DAN sinkronkan data_consent dalam 1 transaksi
+    await withPgTransaction(async (client) => {
+      const { rows: affectedReqs } = await client.query(
+        `UPDATE access_requests
+         SET status = 'Dicabut',
+             relayed_ciphertext = NULL,
+             relayed_nonce = NULL,
+             relayed_auth_tag = NULL,
+             relayed_wrapped_key = NULL
+         WHERE user_id = $1 AND status IN ('Menunggu', 'Disetujui')
+         RETURNING *`,
+        [userId]
+      );
+
+      await client.query(
+        `UPDATE data_consent
+         SET status = 'Dicabut', revoked_at = NOW()
+         WHERE user_id = $1 AND status IN ('Menunggu', 'Disetujui')`,
+        [userId]
+      );
+
+      for (const reqRow of affectedReqs) {
+        await client.query(
+          `INSERT INTO data_consent (
+             consent_id, request_id, request_code, user_id, purpose,
+             fields_scope, status, granted_at, revoked_at, expires_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,'Dicabut',$7,NOW(),$8)
+           ON CONFLICT (request_id) DO UPDATE SET
+             status = 'Dicabut',
+             revoked_at = NOW()`,
+          [
+            crypto.randomUUID(),
+            reqRow.request_id,
+            reqRow.request_code,
+            userId,
+            reqRow.purpose,
+            reqRow.requested_fields,
+            reqRow.decided_at,
+            reqRow.expires_at,
+          ]
+        );
+      }
+    });
     return;
   }
-  for (const r of getStore().access_requests) {
+
+  const store = getStore();
+  for (const r of store.access_requests) {
     if (r.user_id === userId && ['Menunggu', 'Disetujui'].includes(r.status)) {
       r.status = 'Dicabut';
       r.relayed_ciphertext = null;
       r.relayed_nonce = null;
       r.relayed_auth_tag = null;
       r.relayed_wrapped_key = null;
+      upsertMemoryDataConsent(store, {
+        request_id: r.request_id,
+        request_code: r.request_code,
+        user_id: userId,
+        purpose: r.purpose,
+        fields_scope: r.requested_fields,
+        status: 'Dicabut',
+        revoked_at: nowIso,
+        expires_at: r.expires_at,
+      });
+    }
+  }
+  for (const c of store.data_consent) {
+    if (c.user_id === userId && ['Menunggu', 'Disetujui'].includes(c.status)) {
+      c.status = 'Dicabut';
+      c.revoked_at = nowIso;
     }
   }
 }
@@ -931,6 +1231,7 @@ module.exports = {
   resetSimulationData,
   findUserByEmail,
   findUserByAccountCode,
+  updateUserAccountStatus,
   createMuzakkiAccount,
   createSession,
   getSessionUser,
@@ -945,6 +1246,7 @@ module.exports = {
   insertTransaction,
   updateTransactionByCode,
   listAccessRequests,
+  listDataConsents,
   findAccessRequestByCode,
   submitAccessRequest,
   saveAccessDecision,

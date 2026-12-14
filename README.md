@@ -48,7 +48,7 @@ Unduh *dependency* proyek (driver PostgreSQL `pg`) menggunakan NPM:
 npm install
 ```
 
-### Langkah 3 — Siapkan File Konfigurasi `.env`
+### Langkah 3 — Siapkan File Konfigurasi `.env` & Isi Password Database
 Salin file template `.env.example` menjadi `.env`:
 
 - **Di Windows (PowerShell):**
@@ -60,7 +60,7 @@ Salin file template `.env.example` menjadi `.env`:
   cp .env.example .env
   ```
 
-*(Isi default `.env` sudah langsung cocok dengan konfigurasi PostgreSQL di `docker-compose.yml`, sehingga tidak wajib diubah).*
+Lalu buka file **`.env`** dan ganti placeholder `GANTI_DENGAN_PASSWORD_DB_RAHASIA_ANDA` pada `POSTGRES_PASSWORD` serta `DATABASE_URL` dengan password database pilihan Anda (sesuai standar keamanan `CFG-01`, aplikasi dan `docker-compose.yml` tidak menyimpan password bawaan di kode sumber).
 
 ### Langkah 4 — Nyalakan Docker Desktop & Database PostgreSQL
 1. Buka aplikasi **Docker Desktop** di komputer Anda dan tunggu hingga indikator di kiri bawah bertuliskan **Engine running** (hijau).
@@ -112,7 +112,7 @@ http://127.0.0.1:3000
 
 ## 3. Akun Login Demo (4 Peran RBAC)
 
-Anda dapat masuk melalui form login menggunakan kata sandi **`amanah2026`**, atau langsung menekan tombol **Akun Demo** di halaman masuk:
+Demi keamanan autentikasi (`AUTH-01`), seluruh peran wajib masuk menggunakan verifikasi kata sandi (`scrypt`). Tombol pilihan peran di halaman masuk membantu mengisi alamat surel peran terkait, lalu masukkan kata sandi akun awal **`amanah2026`**:
 
 | Peran (Role) | Alamat Surel | Kata Sandi | Kode Akun | Fokus Kewenangan |
 | :--- | :--- | :--- | :--- | :--- |

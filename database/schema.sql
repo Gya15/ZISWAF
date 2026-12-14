@@ -86,10 +86,10 @@ CREATE TABLE IF NOT EXISTS access_requests (
     display_expires_full VARCHAR(64) NOT NULL
 );
 
--- 6. Tabel data_consent: Bukti persetujuan eksplisit, ruang lingkup atribut, tujuan, masa berlaku
+-- 6. Tabel data_consent: Bukti persetujuan eksplisit (DB-01: UNIQUE pada request_id, relasi 1:1)
 CREATE TABLE IF NOT EXISTS data_consent (
     consent_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    request_id UUID NOT NULL REFERENCES access_requests(request_id) ON DELETE CASCADE,
+    request_id UUID NOT NULL UNIQUE REFERENCES access_requests(request_id) ON DELETE CASCADE,
     request_code VARCHAR(24) NOT NULL,
     user_id UUID NOT NULL REFERENCES users(user_id),
     purpose TEXT NOT NULL,
@@ -99,6 +99,28 @@ CREATE TABLE IF NOT EXISTS data_consent (
     revoked_at TIMESTAMPTZ,
     expires_at TIMESTAMPTZ NOT NULL
 );
+
+-- Migrasi idempoten DB-01 untuk volume database lama yang belum memiliki UNIQUE(request_id)
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(c.conkey)
+        WHERE t.relname = 'data_consent'
+          AND c.contype = 'u'
+          AND a.attname = 'request_id'
+    ) THEN
+        DELETE FROM data_consent dc
+        USING data_consent dup
+        WHERE dc.request_id = dup.request_id
+          AND dc.ctid < dup.ctid;
+
+        ALTER TABLE data_consent
+        ADD CONSTRAINT uq_data_consent_request_id UNIQUE (request_id);
+    END IF;
+END $$;
 
 -- 7. Tabel access_logs: Audit metadata anti-tajassus tanpa nilai plaintext identitas (FR-17, FR-18, NFR-06)
 CREATE TABLE IF NOT EXISTS access_logs (

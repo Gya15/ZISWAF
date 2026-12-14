@@ -73,6 +73,10 @@ select {
   transition: transform 0.15s ease, background-color 0.15s ease;
 }
 
+.utility-pill.hidden {
+  display: none;
+}
+
 .utility-pill:hover {
   background: #0d2e25;
   transform: translateY(-1px);

@@ -2,8 +2,11 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const { createAppServer } = require('../server/index');
+const { readConfig, validateStartupConfig } = require('../server/config');
 const repo = require('../server/db/repository');
 const { closePostgresPool, ensurePostgresReady, getPostgresStatus } = require('../server/db/postgres');
+const { resetLoginRateLimiter } = require('../server/security/rateLimiter');
+const { assertNoPlaintextIdentity } = require('../server/services/auditService');
 
 async function requestJson(baseUrl, pathname, options = {}) {
   const headers = {
@@ -16,12 +19,18 @@ async function requestJson(baseUrl, pathname, options = {}) {
     body: options.body ? JSON.stringify(options.body) : undefined,
   });
   const data = await res.json();
-  return { status: res.status, data };
+  return { status: res.status, headers: res.headers, data };
 }
 
 async function runAcceptanceTests() {
+  // Pastikan konfigurasi lingkungan uji deterministik
+  process.env.ENABLE_DEMO_MODE = 'true';
+  process.env.ALLOW_PASSWORDLESS_DEMO_LOGIN = 'false';
+
   await ensurePostgresReady(true);
   await repo.resetSimulationData();
+  resetLoginRateLimiter();
+
   const dbStatus = getPostgresStatus();
   const server = createAppServer();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -52,6 +61,10 @@ async function runAcceptanceTests() {
     let verifikasiToken = '';
     let auditorToken = '';
 
+    // ========================================================================
+    // BAGIAN 1: SKENARIO UJI PROPOSAL (TC-01 s.d. TC-12)
+    // ========================================================================
+
     // TC-01: Login dengan kredensial valid / tidak valid
     await check('TC-01', 'Login valid berhasil; kredensial salah ditolak tanpa membocorkan detail sensitif', async () => {
       const bad = await requestJson(baseUrl, '/api/auth/login', {
@@ -70,9 +83,26 @@ async function runAcceptanceTests() {
       assert.ok(okMz.data.token);
       muzakkiToken = okMz.data.token;
 
-      keuanganToken = (await requestJson(baseUrl, '/api/auth/login', { method: 'POST', body: { demoRole: 'ADMIN_KEUANGAN' } })).data.token;
-      verifikasiToken = (await requestJson(baseUrl, '/api/auth/login', { method: 'POST', body: { demoRole: 'ADMIN_VERIFIKASI' } })).data.token;
-      auditorToken = (await requestJson(baseUrl, '/api/auth/login', { method: 'POST', body: { demoRole: 'AUDITOR_SYARIAH' } })).data.token;
+      keuanganToken = (
+        await requestJson(baseUrl, '/api/auth/login', {
+          method: 'POST',
+          body: { email: 'keuangan@amanah.id', password: 'amanah2026' },
+        })
+      ).data.token;
+
+      verifikasiToken = (
+        await requestJson(baseUrl, '/api/auth/login', {
+          method: 'POST',
+          body: { email: 'verifikasi@amanah.id', password: 'amanah2026' },
+        })
+      ).data.token;
+
+      auditorToken = (
+        await requestJson(baseUrl, '/api/auth/login', {
+          method: 'POST',
+          body: { email: 'auditor@amanah.id', password: 'amanah2026' },
+        })
+      ).data.token;
     });
 
     // TC-02: Akses endpoint lintas peran
@@ -275,10 +305,329 @@ async function runAcceptanceTests() {
       assert.strictEqual(emptyCat.status, 400);
     });
 
-    console.log('============================================================');
-    console.log('SELURUH PENGUJIAN PENERIMAAN BERHASIL (12/12 TEST CASES PASS)');
+    // ========================================================================
+    // BAGIAN 2: REGRESI TEMUAN AUDIT QA (12/12 TEMUAN QA)
+    // ========================================================================
+
+    // QA-SEC-01: Endpoint reset simulasi wajib autentikasi peran khusus & mode demo aktif
+    await check('QA-SEC-01', 'Reset simulasi menolak akses tanpa login (401), menolak Muzakki (403), dan nonaktif di production', async () => {
+      const unauthReset = await requestJson(baseUrl, '/api/demo/reset', { method: 'POST' });
+      assert.strictEqual(unauthReset.status, 401);
+
+      const mzReset = await requestJson(baseUrl, '/api/demo/reset', {
+        method: 'POST',
+        token: muzakkiToken,
+      });
+      assert.strictEqual(mzReset.status, 403);
+
+      // Saat ENABLE_DEMO_MODE dimatikan / production, petugas pun ditolak
+      process.env.ENABLE_DEMO_MODE = 'false';
+      const prodReset = await requestJson(baseUrl, '/api/demo/reset', {
+        method: 'POST',
+        token: auditorToken,
+      });
+      assert.strictEqual(prodReset.status, 403);
+      process.env.ENABLE_DEMO_MODE = 'true';
+
+      // Saat ENABLE_DEMO_MODE=true, Auditor Syariah terautentikasi dapat mereset & tercatat di audit log
+      const staffReset = await requestJson(baseUrl, '/api/demo/reset', {
+        method: 'POST',
+        token: auditorToken,
+      });
+      assert.strictEqual(staffReset.status, 200);
+
+      // Login ulang pasca-reset karena tabel sessions ikut dibersihkan
+      muzakkiToken = (
+        await requestJson(baseUrl, '/api/auth/login', {
+          method: 'POST',
+          body: { email: 'muzakki@contoh.id', password: 'amanah2026' },
+        })
+      ).data.token;
+      keuanganToken = (
+        await requestJson(baseUrl, '/api/auth/login', {
+          method: 'POST',
+          body: { email: 'keuangan@amanah.id', password: 'amanah2026' },
+        })
+      ).data.token;
+      verifikasiToken = (
+        await requestJson(baseUrl, '/api/auth/login', {
+          method: 'POST',
+          body: { email: 'verifikasi@amanah.id', password: 'amanah2026' },
+        })
+      ).data.token;
+      auditorToken = (
+        await requestJson(baseUrl, '/api/auth/login', {
+          method: 'POST',
+          body: { email: 'auditor@amanah.id', password: 'amanah2026' },
+        })
+      ).data.token;
+    });
+
+    // QA-SEC-02: Endpoint inspeksi kriptografi dibatasi hak akses RBAC
+    await check('QA-SEC-02', 'Inspeksi kriptografi menolak akses tanpa login (401) dan menolak peran tidak berwenang (403)', async () => {
+      const unauthInspect = await requestJson(baseUrl, '/api/crypto/inspect');
+      assert.strictEqual(unauthInspect.status, 401);
+
+      const financeInspect = await requestJson(baseUrl, '/api/crypto/inspect', {
+        token: keuanganToken,
+      });
+      assert.strictEqual(financeInspect.status, 403);
+
+      const auditorInspect = await requestJson(baseUrl, '/api/crypto/inspect', {
+        token: auditorToken,
+      });
+      assert.strictEqual(auditorInspect.status, 200);
+      assert.strictEqual(auditorInspect.data.zero_knowledge_proof.viewer_role, 'Auditor Syariah');
+    });
+
+    // QA-AUTH-01: Login menggunakan mode demo tanpa kata sandi dinonaktifkan
+    await check('QA-AUTH-01', 'Login mode demo tanpa kata sandi (demoRole) ditolak (403) secara default', async () => {
+      const demoAttempt = await requestJson(baseUrl, '/api/auth/login', {
+        method: 'POST',
+        body: { demoRole: 'ADMIN_KEUANGAN' },
+      });
+      assert.strictEqual(demoAttempt.status, 403);
+    });
+
+    // QA-AUTH-02: Status akun diperiksa saat login dan validasi sesi
+    await check('QA-AUTH-02', 'Akun nonaktif (INACTIVE) ditolak saat login (403) dan sesi lamanya dihentikan', async () => {
+      const m19LoginOk = await requestJson(baseUrl, '/api/auth/login', {
+        method: 'POST',
+        body: { email: 'm19@contoh.id', password: 'amanah2026' },
+      });
+      assert.strictEqual(m19LoginOk.status, 200);
+      const m19OldToken = m19LoginOk.data.token;
+
+      // Nonaktifkan akun MZ-019
+      const disableRes = await requestJson(baseUrl, '/api/users/MZ-019/status', {
+        method: 'PATCH',
+        token: verifikasiToken,
+        body: { account_status: 'INACTIVE' },
+      });
+      assert.strictEqual(disableRes.status, 200);
+
+      // Sesi lama langsung ditolak
+      const meCheck = await requestJson(baseUrl, '/api/auth/me', { token: m19OldToken });
+      assert.strictEqual(meCheck.status, 401);
+
+      // Login baru dengan kata sandi benar tetap ditolak karena akun INACTIVE
+      const m19LoginBlocked = await requestJson(baseUrl, '/api/auth/login', {
+        method: 'POST',
+        body: { email: 'm19@contoh.id', password: 'amanah2026' },
+      });
+      assert.strictEqual(m19LoginBlocked.status, 403);
+
+      // Aktifkan kembali MZ-019
+      await requestJson(baseUrl, '/api/users/MZ-019/status', {
+        method: 'PATCH',
+        token: verifikasiToken,
+        body: { account_status: 'ACTIVE' },
+      });
+    });
+
+    // QA-AUTH-03: Pembatasan percobaan login berulang (Rate Limiting 429)
+    await check('QA-AUTH-03', 'Percobaan login salah berulang dibatasi dengan HTTP 429 Too Many Requests & Retry-After', async () => {
+      resetLoginRateLimiter();
+      for (let i = 0; i < 5; i++) {
+        const failRes = await requestJson(baseUrl, '/api/auth/login', {
+          method: 'POST',
+          body: { email: 'm62@contoh.id', password: 'salah-' + i },
+        });
+        assert.strictEqual(failRes.status, 401);
+      }
+
+      const sixthAttempt = await requestJson(baseUrl, '/api/auth/login', {
+        method: 'POST',
+        body: { email: 'm62@contoh.id', password: 'amanah2026' },
+      });
+      assert.strictEqual(sixthAttempt.status, 429);
+      assert.ok(sixthAttempt.headers.get('retry-after'));
+      resetLoginRateLimiter();
+    });
+
+    // QA-SEC-03: Private key tidak disimpan di localStorage (menggunakan IndexedDB non-extractable CryptoKey)
+    await check('QA-SEC-03', 'Modul kriptografi klien menyimpan CryptoKey non-extractable (extractable: false) di IndexedDB tanpa localStorage.setItem', async () => {
+      const cryptoSource = fs.readFileSync(
+        path.join(__dirname, '..', 'public', 'js', 'crypto.js'),
+        'utf8'
+      );
+      assert.ok(!cryptoSource.includes('localStorage.setItem'), 'Tidak boleh menyimpan kunci di localStorage');
+      assert.ok(cryptoSource.includes('indexedDB.open'), 'Wajib menggunakan IndexedDB keystore');
+      assert.ok(
+        /generateKey\(\s*\{[\s\S]*?name:\s*'RSA-OAEP'[\s\S]*?\},\s*false\s*,/.test(cryptoSource),
+        'Private key RSA-OAEP wajib dibuat dengan extractable = false'
+      );
+    });
+
+    // QA-AUD-01: Pencatatan audit tidak dapat dilewati dari sisi pengguna (silentBootstrap diabaikan)
+    await check('QA-AUD-01', 'Parameter silentBootstrap dari klien tidak dapat melewati pencatatan audit server', async () => {
+      const beforeCount = (await repo.listAuditLogs()).length;
+      const updateRes = await requestJson(baseUrl, '/api/profile/encrypted', {
+        method: 'PUT',
+        token: muzakkiToken,
+        body: {
+          encrypted_payload: 'Y2lwaGVydGV4dC11amlxYQ==',
+          nonce: 'bm9uY2UtdWppcWE=',
+          auth_tag: 'dGFnLXVqaXFh',
+          encrypted_session_key: 'd3JhcHBlZC11amlxYQ==',
+          silentBootstrap: true,
+        },
+      });
+      assert.strictEqual(updateRes.status, 200);
+      const afterLogs = await repo.listAuditLogs();
+      assert.strictEqual(afterLogs.length, beforeCount + 1);
+    });
+
+    // QA-AUD-02: Pemeriksaan data pribadi menyeluruh pada log audit (nama kolom variasi & pola nilai PII)
+    await check('QA-AUD-02', 'Filter DLP audit menolak variasi nama field PII, email, telepon, NIK 16 digit, & hash rahasia', async () => {
+      assert.throws(() =>
+        assertNoPlaintextIdentity({
+          action: 'Uji',
+          fullName: 'Nadia Rahma',
+        })
+      );
+      assert.throws(() =>
+        assertNoPlaintextIdentity({
+          action: 'Uji',
+          no_telp_pengguna: '081234567890',
+        })
+      );
+      assert.throws(() =>
+        assertNoPlaintextIdentity({
+          action: 'Kontak muzakki@contoh.id diakses',
+        })
+      );
+      assert.throws(() =>
+        assertNoPlaintextIdentity({
+          purpose: 'Verifikasi nomor 0812 3456 7024',
+        })
+      );
+      assert.throws(() =>
+        assertNoPlaintextIdentity({
+          purpose: 'Cek NIK 3273011234560001',
+        })
+      );
+    });
+
+    // QA-DB-01: Kolom request_id pada data_consent memiliki batasan UNIQUE (1:1)
+    await check('QA-DB-01', 'Tabel data_consent menerapkan UNIQUE pada request_id sehingga tidak terjadi duplikasi persetujuan', async () => {
+      const schemaText = fs.readFileSync(
+        path.join(__dirname, '..', 'database', 'schema.sql'),
+        'utf8'
+      );
+      assert.ok(
+        /CREATE TABLE IF NOT EXISTS data_consent[\s\S]*?request_id\s+UUID\s+NOT NULL\s+UNIQUE/i.test(
+          schemaText
+        ),
+        'schema.sql wajib memiliki UNIQUE pada data_consent.request_id'
+      );
+
+      await requestJson(baseUrl, '/api/access-requests/AKS-025/decide', {
+        method: 'POST',
+        token: muzakkiToken,
+        body: {
+          decision: 'Disetujui',
+          relayed_envelope: {
+            ciphertext: 'Y2lwaGVyLWRiMDE=',
+            nonce: 'bm9uY2UtZGIwMQ==',
+            auth_tag: 'dGFnLWRiMDE=',
+            wrapped_key: 'a2V5LWRiMDE=',
+          },
+        },
+      });
+
+      const aks025 = await repo.findAccessRequestByCode('AKS-025');
+      const allConsents = await repo.listDataConsents();
+      const matchingConsents = allConsents.filter((c) => c.request_id === aks025.request_id);
+      assert.strictEqual(matchingConsents.length, 1);
+    });
+
+    // QA-DB-02: Proses pencabutan persetujuan menggunakan transaksi atomik (rollback jika terjadi kegagalan)
+    await check('QA-DB-02', 'Pencabutan persetujuan berjalan dalam transaksi atomik dan rollback utuh jika terjadi kegagalan', async () => {
+      const aksBefore = await repo.findAccessRequestByCode('AKS-025');
+      assert.strictEqual(aksBefore.status, 'Disetujui');
+
+      await assert.rejects(() =>
+        repo.revokeActiveConsent(aksBefore, { simulateMidTransactionError: true })
+      );
+
+      const aksAfterFail = await repo.findAccessRequestByCode('AKS-025');
+      const consentsAfterFail = (await repo.listDataConsents()).find(
+        (c) => c.request_id === aksBefore.request_id
+      );
+      assert.strictEqual(aksAfterFail.status, 'Disetujui');
+      assert.strictEqual(consentsAfterFail.status, 'Disetujui');
+    });
+
+    // QA-DB-03: Status data_consent ikut diperbarui pada proses kedaluwarsa & pencabutan massal
+    await check('QA-DB-03', 'Status data_consent sinkron otomatis pada kedaluwarsa izin dan pencabutan massal penghapusan data', async () => {
+      // 1) Uji sinkronisasi kedaluwarsa pada permintaan yang sudah melewati expires_at
+      const verUser = await repo.findUserByEmail('verifikasi@amanah.id');
+      const mzUser = await repo.findUserByAccountCode('MZ-024');
+      const shortLivedReq = await repo.submitAccessRequest({
+        adminUser: verUser,
+        targetUser: mzUser,
+        requestedField: 'Kota domisili',
+        purpose: 'Uji sinkronisasi kedaluwarsa DB-03',
+        expiresLabel: 'Telah berakhir',
+        expiresAtIso: new Date(Date.now() - 5000).toISOString(),
+        createNew: true,
+      });
+
+      // Pemicu evaluasi kedaluwarsa
+      await repo.listAccessRequests();
+      const expiredConsents = await repo.listDataConsents();
+      const matchedExpired = expiredConsents.find(
+        (c) => c.request_id === shortLivedReq.request_id
+      );
+      assert.ok(matchedExpired);
+      assert.strictEqual(matchedExpired.status, 'Kedaluwarsa');
+
+      // 2) Uji sinkronisasi pencabutan massal saat Muzakki mengajukan penghapusan data
+      await requestJson(baseUrl, '/api/privacy/delete-request', {
+        method: 'POST',
+        token: muzakkiToken,
+      });
+      const aks025Now = await repo.findAccessRequestByCode('AKS-025');
+      const consent025Now = (await repo.listDataConsents()).find(
+        (c) => c.request_id === aks025Now.request_id
+      );
+      assert.strictEqual(aks025Now.status, 'Dicabut');
+      assert.strictEqual(consent025Now.status, 'Dicabut');
+      assert.ok(consent025Now.revoked_at);
+    });
+
+    // QA-CFG-01: Tidak ada password database bawaan di source code & validasi wajib di mode postgres/production
+    await check('QA-CFG-01', 'Kode konfigurasi tidak memuat password database bawaan dan mewajibkan variabel lingkungan rahasia', async () => {
+      const configSource = fs.readFileSync(path.join(__dirname, '..', 'server', 'config.js'), 'utf8');
+      const composeSource = fs.readFileSync(
+        path.join(__dirname, '..', 'docker-compose.yml'),
+        'utf8'
+      );
+      assert.ok(!configSource.includes('amanah_db_2026'));
+      assert.ok(!composeSource.includes('amanah_db_2026'));
+
+      const savedUrl = process.env.DATABASE_URL;
+      const savedPwd = process.env.POSTGRES_PASSWORD;
+      const savedMode = process.env.DB_MODE;
+      try {
+        delete process.env.DATABASE_URL;
+        delete process.env.POSTGRES_PASSWORD;
+        process.env.DB_MODE = 'postgres';
+        assert.strictEqual(readConfig().HAS_PG_CREDENTIALS, false);
+        assert.throws(() => validateStartupConfig());
+      } finally {
+        if (savedUrl !== undefined) process.env.DATABASE_URL = savedUrl;
+        if (savedPwd !== undefined) process.env.POSTGRES_PASSWORD = savedPwd;
+        if (savedMode !== undefined) process.env.DB_MODE = savedMode;
+        else delete process.env.DB_MODE;
+      }
+    });
+
+    console.log('====================================================================');
+    console.log('SELURUH PENGUJIAN BERHASIL (24/24 PASS: 12 TC PROPOSAL + 12 QA FIXES)');
     console.log(`Engine Basis Data Uji: ${dbStatus.engine_label}`);
-    console.log('============================================================');
+    console.log('====================================================================');
     passed.forEach((line) => console.log(` [PASS] ${line}`));
   } finally {
     await new Promise((resolve) => server.close(resolve));

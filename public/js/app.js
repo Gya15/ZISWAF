@@ -16,15 +16,21 @@ const DEFAULT_MUZAKKI_PROFILE = {
 };
 
 const state = {
+  serverConfig: {
+    demo_mode_enabled: false,
+    passwordless_demo_login_enabled: false,
+  },
+
   // Portal state: 'Masuk' | 'Daftar' | 'Terdaftar' | 'Gagal'
   portalMode: 'Masuk',
   portalForm: {
     loginEmail: 'muzakki@contoh.id',
-    loginPassword: 'amanah2026',
+    loginPassword: '',
     regName: 'Nadia Rahma',
     regEmail: 'muzakki@contoh.id',
-    regPassword: 'amanah2026',
+    regPassword: '',
     errorMsg: 'Surel atau kata sandi tidak sesuai. Coba lagi dengan akun contoh.',
+    infoNotice: '',
   },
 
   // Authenticated session
@@ -254,6 +260,13 @@ function renderPortalScreen() {
               <p class="soft-callout__desc">${escapeHtml(f.errorMsg)}</p>
             </div>
           `
+          : f.infoNotice
+          ? `
+            <div class="soft-callout soft-callout--compact" role="status">
+              <p class="soft-callout__title">Verifikasi kata sandi diperlukan</p>
+              <p class="soft-callout__desc">${escapeHtml(f.infoNotice)}</p>
+            </div>
+          `
           : ''
       }
       <div class="form-field">
@@ -274,6 +287,7 @@ function renderPortalScreen() {
           class="form-field__input"
           type="password"
           value="${escapeHtml(f.loginPassword)}"
+          placeholder="••••••••••"
           data-bind="loginPassword"
           autocomplete="current-password"
         />
@@ -302,7 +316,7 @@ function renderPortalScreen() {
       </div>
       <div class="form-field">
         <label class="form-field__label" for="inputRegPassword">Kata sandi</label>
-        <input id="inputRegPassword" class="form-field__input" type="password" value="${escapeHtml(f.regPassword)}" data-bind="regPassword" />
+        <input id="inputRegPassword" class="form-field__input" type="password" value="${escapeHtml(f.regPassword)}" placeholder="••••••••••" data-bind="regPassword" />
       </div>
       <p class="helper-caption">Data contoh untuk simulasi; jangan masukkan data pribadi.</p>
       <button type="button" class="btn btn--utama" data-action="register-submit">Buat akun contoh</button>
@@ -1483,12 +1497,45 @@ function renderDialogOverlay() {
 // ============================================================================
 // PANEL PENDAMPING DESKTOP: BUKTI KRIPTOGRAFI ZERO-KNOWLEDGE & SYARIAH
 // ============================================================================
+function canInspectCrypto() {
+  return Boolean(
+    state.user && ['MUZAKKI', 'AUDITOR_SYARIAH'].includes(state.user.role_id)
+  );
+}
+
+function canResetSimulation() {
+  return Boolean(
+    state.serverConfig.demo_mode_enabled &&
+      state.user &&
+      ['ADMIN_KEUANGAN', 'ADMIN_VERIFIKASI', 'AUDITOR_SYARIAH'].includes(state.user.role_id)
+  );
+}
+
+function updateUtilityToolbarVisibility() {
+  const btnInspector = document.getElementById('btnToggleInspector');
+  const btnReset = document.getElementById('btnResetDemo');
+  const allowInspect = canInspectCrypto();
+  const allowReset = canResetSimulation();
+
+  if (btnInspector) {
+    btnInspector.classList.toggle('hidden', !allowInspect);
+  }
+  if (btnReset) {
+    btnReset.classList.toggle('hidden', !allowReset);
+  }
+  if (!allowInspect) {
+    state.inspectorOpen = false;
+    state.cryptoProof = null;
+  }
+}
+
 function renderInspectorPanel() {
+  updateUtilityToolbarVisibility();
   const drawer = document.getElementById('inspectorDrawer');
   const container = document.getElementById('inspectorContent');
   if (!drawer || !container) return;
 
-  if (!state.inspectorOpen) {
+  if (!state.inspectorOpen || !canInspectCrypto()) {
     drawer.classList.add('hidden');
     return;
   }
@@ -1504,31 +1551,23 @@ function renderInspectorPanel() {
     </div>
     <h2 class="inspector-title">Inspeksi Kriptografi &amp; Amanah Data</h2>
     <p class="helper-caption">
-      Panel ini menampilkan bukti nyata eksekusi Web Crypto API di peramban dan pemisahan penyimpanan di server sesuai Proposal Bab 4, 7, &amp; 8.
+      Akses terotorisasi RBAC (${escapeHtml(state.user?.role_label || '-')} · ${escapeHtml(state.user?.account_code || '-')}). Menampilkan bukti eksekusi Web Crypto API &amp; penyimpanan terpisah sesuai Proposal Bab 4, 7, &amp; 8.
     </p>
 
     <div class="inspector-box">
       <p class="inspector-box__head">Mesin Basis Data (Lapisan Penyimpanan)</p>
       <div class="inspector-code">
         Status DB: ${escapeHtml(proof?.storage_engine || 'Memeriksa koneksi...')}<br/>
-        Skema: PostgreSQL 9 Tabel (users, personal_info, transactions, access_requests, data_consent, access_logs, data_requests, roles, sessions)
+        Skema: PostgreSQL 9 Tabel (UNIQUE request_id pada data_consent &amp; Transaksi Atomik ACID)
       </div>
     </div>
 
     <div class="inspector-box">
-      <p class="inspector-box__head">Pindah Cepat Peran (Uji Lintas Aktor)</p>
-      <div class="role-quick-grid">
-        <button type="button" class="role-quick-btn" data-action="demo-login" data-role="MUZAKKI">Muzakki (MZ-024)</button>
-        <button type="button" class="role-quick-btn" data-action="demo-login" data-role="ADMIN_KEUANGAN">Admin Keuangan</button>
-        <button type="button" class="role-quick-btn" data-action="demo-login" data-role="ADMIN_VERIFIKASI">Admin Verifikasi</button>
-        <button type="button" class="role-quick-btn" data-action="demo-login" data-role="AUDITOR_SYARIAH">Auditor Syariah</button>
-      </div>
-    </div>
-
-    <div class="inspector-box">
-      <p class="inspector-box__head">Kunci Perangkat Lokal (Web Crypto RSA-OAEP 2048)</p>
-      <p class="helper-caption">Private key tetap di memori peramban (non-extractable) &amp; tidak pernah dikirim ke server (NFR-02).</p>
+      <p class="inspector-box__head">Penyimpanan Kunci Aman (SEC-03 • IndexedDB)</p>
+      <p class="helper-caption">Private key dibuat dengan extractable: false dan disimpan sebagai objek CryptoKey di IndexedDB (tidak pernah masuk ke localStorage atau server).</p>
       <div class="inspector-code">
+        Mekanisme: ${escapeHtml(mzKey?.storageBackend || 'IndexedDB Non-Extractable CryptoKey')}<br/>
+        PrivateKey Extractable: ${escapeHtml(String(mzKey?.privateKeyExtractable ?? false))}<br/>
         Muzakki PubKey FP: ${escapeHtml(mzKey ? mzKey.fingerprint : 'Belum diinisialisasi')}<br/>
         Verifikasi PubKey FP: ${escapeHtml(verKey ? verKey.fingerprint : 'Belum diinisialisasi')}
       </div>
@@ -1625,6 +1664,10 @@ async function initializeClientKeyrings() {
 }
 
 async function refreshCryptoProof() {
+  if (!canInspectCrypto()) {
+    state.cryptoProof = null;
+    return;
+  }
   const res = await apiRequest('/api/crypto/inspect');
   if (res.ok && res.data.zero_knowledge_proof) {
     state.cryptoProof = res.data.zero_knowledge_proof;
@@ -1633,7 +1676,7 @@ async function refreshCryptoProof() {
 
 async function syncRoleData() {
   if (!state.user) {
-    await refreshCryptoProof();
+    state.cryptoProof = null;
     renderApp();
     return;
   }
@@ -1654,11 +1697,11 @@ async function syncRoleData() {
     if (profRes.ok && profRes.data.personal_info && mzKey) {
       const info = profRes.data.personal_info;
       if (info.is_bootstrap_synthetic) {
-        // Enkripsi profil awal dengan kunci asli Web Crypto perangkat & unggah ciphertext ke server
+        // Enkripsi profil awal dengan kunci asli Web Crypto perangkat & unggah ciphertext ke server (tanpa melewati audit — AUD-01)
         const realEnvelope = await encryptPayloadForPublicKey(state.muzakkiProfile, mzKey.publicKey);
         await apiRequest('/api/profile/encrypted', {
           method: 'PUT',
-          body: { ...realEnvelope, silentBootstrap: true },
+          body: realEnvelope,
         });
       } else {
         try {
@@ -1669,11 +1712,10 @@ async function syncRoleData() {
             kode_akun: state.user.account_code || 'MZ-024',
           };
         } catch {
-          // Jika sesi server di-reset tetapi keyring lama berubah, enkripsi ulang profil lokal
           const realEnvelope = await encryptPayloadForPublicKey(state.muzakkiProfile, mzKey.publicKey);
           await apiRequest('/api/profile/encrypted', {
             method: 'PUT',
-            body: { ...realEnvelope, silentBootstrap: true },
+            body: realEnvelope,
           });
         }
       }
@@ -1749,6 +1791,7 @@ async function handleAction(action, btn) {
   switch (action) {
     case 'portal-mode': {
       state.portalMode = btn.dataset.mode || 'Masuk';
+      state.portalForm.infoNotice = '';
       renderApp();
       break;
     }
@@ -1756,12 +1799,12 @@ async function handleAction(action, btn) {
     case 'login-simulate-fail': {
       const res = await apiRequest('/api/auth/login', {
         method: 'POST',
-        body: { simulateFailure: true },
+        body: { email: state.portalForm.loginEmail, simulateFailure: true },
       });
       state.portalForm.errorMsg =
         res.data?.error || 'Surel atau kata sandi tidak sesuai. Coba lagi dengan akun contoh.';
+      state.portalForm.infoNotice = '';
       state.portalMode = 'Gagal';
-      await refreshCryptoProof();
       renderApp();
       break;
     }
@@ -1777,11 +1820,13 @@ async function handleAction(action, btn) {
       if (!res.ok) {
         state.portalForm.errorMsg =
           res.data?.error || 'Surel atau kata sandi tidak sesuai. Coba lagi dengan akun contoh.';
+        state.portalForm.infoNotice = '';
         state.portalMode = 'Gagal';
-        await refreshCryptoProof();
         renderApp();
         return;
       }
+      state.portalForm.loginPassword = '';
+      state.portalForm.infoNotice = '';
       setSessionToken(res.data.token);
       state.user = res.data.user;
       state.activeTab = 'Ringkasan';
@@ -1792,16 +1837,40 @@ async function handleAction(action, btn) {
 
     case 'demo-login': {
       const demoRole = btn.dataset.role;
-      const res = await apiRequest('/api/auth/login', {
-        method: 'POST',
-        body: { demoRole },
-      });
-      if (res.ok) {
-        setSessionToken(res.data.token);
-        state.user = res.data.user;
-        state.activeTab = 'Ringkasan';
-        state.dialog = null;
-        await syncRoleData();
+      const roleEmailMap = {
+        MUZAKKI: { email: 'muzakki@contoh.id', label: 'Muzakki' },
+        ADMIN_KEUANGAN: { email: 'keuangan@amanah.id', label: 'Admin Keuangan' },
+        ADMIN_VERIFIKASI: { email: 'verifikasi@amanah.id', label: 'Admin Verifikasi' },
+        AUDITOR_SYARIAH: { email: 'auditor@amanah.id', label: 'Auditor Syariah' },
+      };
+      const chosen = roleEmailMap[demoRole];
+      if (!chosen) break;
+
+      if (state.serverConfig.passwordless_demo_login_enabled) {
+        const res = await apiRequest('/api/auth/login', {
+          method: 'POST',
+          body: { demoRole },
+        });
+        if (res.ok) {
+          setSessionToken(res.data.token);
+          state.user = res.data.user;
+          state.activeTab = 'Ringkasan';
+          state.dialog = null;
+          await syncRoleData();
+          break;
+        }
+      }
+
+      // AUTH-01: Mode standar mewajibkan kata sandi akun (tidak melewati verifikasi kata sandi)
+      state.portalForm.loginEmail = chosen.email;
+      if (state.portalForm.loginPassword) {
+        await handleAction('login-submit', btn);
+      } else {
+        state.portalMode = 'Masuk';
+        state.portalForm.infoNotice = `Surel ${chosen.label} (${chosen.email}) telah dipilih. Masukkan kata sandi akun lalu tekan Masuk.`;
+        renderApp();
+        const pwdEl = document.getElementById('inputLoginPassword');
+        if (pwdEl) pwdEl.focus();
       }
       break;
     }
@@ -1822,7 +1891,7 @@ async function handleAction(action, btn) {
         method: 'POST',
         body: {
           email: profilePayload.surel,
-          password: state.portalForm.regPassword || 'amanah2026',
+          password: state.portalForm.regPassword,
           public_key: mzKey ? mzKey.publicJwkString : null,
           encrypted_profile: encryptedProfile,
         },
@@ -1835,9 +1904,9 @@ async function handleAction(action, btn) {
         return;
       }
 
+      state.portalForm.regPassword = '';
       state.portalForm.loginEmail = profilePayload.surel;
       state.portalMode = 'Terdaftar';
-      await refreshCryptoProof();
       renderApp();
       break;
     }
@@ -1846,9 +1915,11 @@ async function handleAction(action, btn) {
       await apiRequest('/api/auth/logout', { method: 'POST' });
       setSessionToken(null);
       state.user = null;
+      state.inspectorOpen = false;
+      state.cryptoProof = null;
       state.portalMode = 'Masuk';
+      state.portalForm.infoNotice = '';
       state.dialog = null;
-      await refreshCryptoProof();
       renderApp();
       break;
     }
@@ -2304,15 +2375,18 @@ function attachGlobalListeners() {
   const btnResetDemo = document.getElementById('btnResetDemo');
   if (btnResetDemo) {
     btnResetDemo.addEventListener('click', async () => {
-      await apiRequest('/api/demo/reset', { method: 'POST' });
-      clearAllDemoKeyrings();
+      if (!canResetSimulation()) return;
+      const res = await apiRequest('/api/demo/reset', { method: 'POST' });
+      if (!res.ok) return;
+      await clearAllDemoKeyrings();
       setSessionToken(null);
       state.user = null;
+      state.inspectorOpen = false;
+      state.cryptoProof = null;
       state.portalMode = 'Masuk';
       state.muzakkiProfile = { ...DEFAULT_MUZAKKI_PROFILE };
       state.dialog = null;
       await initializeClientKeyrings();
-      await refreshCryptoProof();
       renderApp();
     });
   }
@@ -2321,6 +2395,14 @@ function attachGlobalListeners() {
 async function bootstrap() {
   attachGlobalListeners();
   await initializeClientKeyrings();
+
+  const cfgRes = await apiRequest('/api/auth/config');
+  if (cfgRes.ok) {
+    state.serverConfig = {
+      demo_mode_enabled: Boolean(cfgRes.data.demo_mode_enabled),
+      passwordless_demo_login_enabled: Boolean(cfgRes.data.passwordless_demo_login_enabled),
+    };
+  }
 
   if (getSessionToken()) {
     const me = await apiRequest('/api/auth/me');
@@ -2332,7 +2414,6 @@ async function bootstrap() {
     setSessionToken(null);
   }
 
-  await refreshCryptoProof();
   renderApp();
 }
 

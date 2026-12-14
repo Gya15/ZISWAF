@@ -14,12 +14,12 @@
 </head>
 <body>
   <div class="workspace-layout" id="workspaceLayout">
-    <!-- Floating Desktop Toolbar (di luar kanvas Figma 390x844 agar desain Figma 100% murni) -->
-    <div class="desktop-utility-bar" aria-label="Kontrol demonstrasi purwarupa">
-      <button type="button" class="utility-pill" id="btnToggleInspector">
+    <!-- Floating Desktop Toolbar: Hanya muncul setelah pengguna login sesuai hak akses peran (SEC-01 & SEC-02) -->
+    <div class="desktop-utility-bar" id="desktopUtilityBar" aria-label="Kontrol pengawasan dan simulasi">
+      <button type="button" class="utility-pill hidden" id="btnToggleInspector">
         <span>Inspeksi Privacy-First &amp; Kriptografi</span>
       </button>
-      <button type="button" class="utility-pill utility-pill--subtle" id="btnResetDemo" title="Kembalikan data simulasi ke kondisi awal">
+      <button type="button" class="utility-pill utility-pill--subtle hidden" id="btnResetDemo" title="Kembalikan data simulasi ke kondisi awal (khusus petugas pada mode pengembangan)">
         <span>Reset Simulasi</span>
       </button>
     </div>
@@ -29,7 +29,7 @@
       <div class="amanah-phone" id="appRoot"></div>
     </main>
 
-    <!-- Panel Pendamping Desktop: Bukti Zero-Knowledge, Web Crypto API, RBAC, & Landasan Syariah -->
+    <!-- Panel Pendamping Desktop: Bukti Zero-Knowledge, Web Crypto API, RBAC, & Landasan Syariah (SEC-02: Terotorisasi) -->
     <aside class="inspector-drawer hidden" id="inspectorDrawer" aria-label="Panel Bukti Kriptografi dan Arsitektur">
       <div class="inspector-inner" id="inspectorContent"></div>
     </aside>
