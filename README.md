@@ -60,7 +60,9 @@ Salin file template `.env.example` menjadi `.env`:
   cp .env.example .env
   ```
 
-Lalu buka file **`.env`** dan ganti placeholder `GANTI_DENGAN_PASSWORD_DB_RAHASIA_ANDA` pada `POSTGRES_PASSWORD` serta `DATABASE_URL` dengan password database pilihan Anda (sesuai standar keamanan `CFG-01`, aplikasi dan `docker-compose.yml` tidak menyimpan password bawaan di kode sumber).
+Lalu buka file **`.env`** dan isi dua password terpisah (sesuai standar keamanan `CFG-01` & *Least Privilege Database Role*):
+1. `POSTGRES_PASSWORD` — password khusus pemilik skema (*owner*) untuk inisialisasi container/migrasi DDL.
+2. `APP_DB_PASSWORD` & `DATABASE_URL` — password khusus akun aplikasi terbatas **`ziswaf_app`** (`NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEDB`, `NOCREATEROLE`) yang dipakai oleh aplikasi web saat *runtime*.
 
 ### Langkah 4 — Nyalakan Docker Desktop & Database PostgreSQL
 1. Buka aplikasi **Docker Desktop** di komputer Anda dan tunggu hingga indikator di kiri bawah bertuliskan **Engine running** (hijau).
@@ -129,6 +131,7 @@ Demi keamanan autentikasi (`AUTH-01`), seluruh peran wajib masuk menggunakan ver
 | :--- | :--- |
 | `npm install` | Menginstal *dependency* proyek (`pg`). Dijalankan sekali saat pertama *clone*. |
 | `npm run db:up` | Menyalakan container PostgreSQL 16 di Docker (`docker compose up -d`). |
+| `npm run db:migrate` | Menjalankan migrasi skema & memastikan role aplikasi `ziswaf_app` berstatus `NOSUPERUSER` dan `NOBYPASSRLS`. |
 | `npm run db:down` | Mematikan container PostgreSQL (`docker compose down`). |
 | `npm run db:seed` | Memuat ulang skema tabel & me-reset data simulasi awal ke PostgreSQL. |
 | `npm run db:reset` | Menghapus volume lama PostgreSQL dan membuat ulang container bersih dari awal. |
@@ -153,7 +156,12 @@ Lalu jalankan perintah SQL berikut:
 -- 1. Lihat daftar seluruh tabel (9 tabel)
 \dt
 
--- 2. Bukti Zero-Knowledge: tabel personal_info hanya menyimpan ciphertext, nonce, & auth_tag (TC-08)
+-- 2. Bukti Least-Privilege DB Role: akun aplikasi ziswaf_app memiliki rolsuper = f & rolbypassrls = f
+SELECT rolname, rolsuper, rolbypassrls, rolcreatedb, rolcreaterole
+FROM pg_roles
+WHERE rolname = 'ziswaf_app';
+
+-- 3. Bukti Zero-Knowledge: tabel personal_info hanya menyimpan ciphertext, nonce, & auth_tag (TC-08)
 SELECT user_id, key_version, nonce, auth_tag, LEFT(encrypted_payload, 36) AS cipher_preview
 FROM personal_info;
 

@@ -4,7 +4,12 @@ const path = require('path');
 const { createAppServer } = require('../server/index');
 const { readConfig, validateStartupConfig } = require('../server/config');
 const repo = require('../server/db/repository');
-const { closePostgresPool, ensurePostgresReady, getPostgresStatus } = require('../server/db/postgres');
+const {
+  closePostgresPool,
+  ensurePostgresReady,
+  getPostgresStatus,
+  assertLeastPrivilegeRole,
+} = require('../server/db/postgres');
 const { resetLoginRateLimiter } = require('../server/security/rateLimiter');
 const { assertNoPlaintextIdentity } = require('../server/services/auditService');
 
@@ -605,27 +610,103 @@ async function runAcceptanceTests() {
         'utf8'
       );
       assert.ok(!configSource.includes('amanah_db_2026'));
+      assert.ok(!configSource.includes('amanah_app_leastpriv_2026'));
       assert.ok(!composeSource.includes('amanah_db_2026'));
+      assert.ok(!composeSource.includes('amanah_app_leastpriv_2026'));
 
       const savedUrl = process.env.DATABASE_URL;
       const savedPwd = process.env.POSTGRES_PASSWORD;
+      const savedAppPwd = process.env.APP_DB_PASSWORD;
       const savedMode = process.env.DB_MODE;
       try {
         delete process.env.DATABASE_URL;
         delete process.env.POSTGRES_PASSWORD;
+        delete process.env.APP_DB_PASSWORD;
         process.env.DB_MODE = 'postgres';
         assert.strictEqual(readConfig().HAS_PG_CREDENTIALS, false);
         assert.throws(() => validateStartupConfig());
       } finally {
         if (savedUrl !== undefined) process.env.DATABASE_URL = savedUrl;
         if (savedPwd !== undefined) process.env.POSTGRES_PASSWORD = savedPwd;
+        if (savedAppPwd !== undefined) process.env.APP_DB_PASSWORD = savedAppPwd;
         if (savedMode !== undefined) process.env.DB_MODE = savedMode;
         else delete process.env.DB_MODE;
       }
     });
 
+    // QA-DB-04: Akun database runtime aplikasi dilarang memiliki hak SUPERUSER dan BYPASSRLS
+    await check('QA-DB-04', 'Akun database aplikasi wajib NOSUPERUSER & NOBYPASSRLS (ditolak jika rolsuper/rolbypassrls aktif)', async () => {
+      // 1) Guard runtime menolak role dengan SUPERUSER atau BYPASSRLS
+      assert.throws(() =>
+        assertLeastPrivilegeRole({
+          db_user: 'ziswaf_admin',
+          rolsuper: true,
+          rolbypassrls: true,
+          rolcreatedb: true,
+          rolcreaterole: true,
+        })
+      );
+      assert.throws(() =>
+        assertLeastPrivilegeRole({
+          db_user: 'custom_rls_bypasser',
+          rolsuper: false,
+          rolbypassrls: true,
+          rolcreatedb: false,
+          rolcreaterole: false,
+        })
+      );
+      // Role terbatas lulus validasi
+      assert.doesNotThrow(() =>
+        assertLeastPrivilegeRole({
+          db_user: 'ziswaf_app',
+          rolsuper: false,
+          rolbypassrls: false,
+          rolcreatedb: false,
+          rolcreaterole: false,
+        })
+      );
+
+      // 2) Startup config menolak jika APP_DB_USER / DATABASE_URL memakai akun superuser POSTGRES_USER
+      const savedUrl = process.env.DATABASE_URL;
+      const savedOwner = process.env.POSTGRES_USER;
+      const savedOwnerPwd = process.env.POSTGRES_PASSWORD;
+      const savedDb = process.env.POSTGRES_DB;
+      try {
+        process.env.POSTGRES_DB = 'ziswaf_amanah';
+        process.env.POSTGRES_USER = 'ziswaf_admin';
+        process.env.POSTGRES_PASSWORD = 'secret_owner_password';
+        process.env.DATABASE_URL =
+          'postgresql://ziswaf_admin:secret_owner_password@127.0.0.1:5432/ziswaf_amanah';
+        assert.throws(() => validateStartupConfig());
+      } finally {
+        if (savedUrl !== undefined) process.env.DATABASE_URL = savedUrl;
+        else delete process.env.DATABASE_URL;
+        if (savedOwner !== undefined) process.env.POSTGRES_USER = savedOwner;
+        else delete process.env.POSTGRES_USER;
+        if (savedOwnerPwd !== undefined) process.env.POSTGRES_PASSWORD = savedOwnerPwd;
+        else delete process.env.POSTGRES_PASSWORD;
+        if (savedDb !== undefined) process.env.POSTGRES_DB = savedDb;
+        else delete process.env.POSTGRES_DB;
+      }
+
+      // 3) Verifikasi skrip Docker init & koneksi aktif (bila PostgreSQL terhubung)
+      const initScript = fs.readFileSync(
+        path.join(__dirname, '..', 'database', 'init-app-user.sh'),
+        'utf8'
+      );
+      assert.ok(initScript.includes('NOSUPERUSER'));
+      assert.ok(initScript.includes('NOBYPASSRLS'));
+
+      const liveStatus = getPostgresStatus();
+      if (liveStatus.connected) {
+        assert.strictEqual(liveStatus.role_security.rolsuper, false);
+        assert.strictEqual(liveStatus.role_security.rolbypassrls, false);
+        assert.strictEqual(liveStatus.role_security.least_privilege_verified, true);
+      }
+    });
+
     console.log('====================================================================');
-    console.log('SELURUH PENGUJIAN BERHASIL (24/24 PASS: 12 TC PROPOSAL + 12 QA FIXES)');
+    console.log('SELURUH PENGUJIAN BERHASIL (25/25 PASS: 12 TC PROPOSAL + 13 QA FIXES)');
     console.log(`Engine Basis Data Uji: ${dbStatus.engine_label}`);
     console.log('====================================================================');
     passed.forEach((line) => console.log(` [PASS] ${line}`));

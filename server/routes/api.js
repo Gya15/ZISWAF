@@ -1199,6 +1199,7 @@ async function handleApiRequest(req, res, pathname, searchParams) {
           viewer_account_code: guard.user.account_code,
           storage_engine: storageInfo.engine_label,
           postgres_connected: storageInfo.connected,
+          db_role_security: storageInfo.role_security || null,
           server_stores_private_key: false,
           private_key_storage_mechanism: 'IndexedDB Non-Extractable CryptoKey',
           personal_info_row: cipherRow

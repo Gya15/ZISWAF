@@ -1593,6 +1593,7 @@ function renderInspectorPanel() {
       <p class="inspector-box__head">Mesin Basis Data (Lapisan Penyimpanan)</p>
       <div class="inspector-code">
         Status DB: ${escapeHtml(proof?.storage_engine || 'Memeriksa koneksi...')}<br/>
+        Role DB: ${escapeHtml(proof?.db_role_security?.db_user || 'ziswaf_app')} (SUPERUSER: ${escapeHtml(String(proof?.db_role_security?.rolsuper ?? false))}, BYPASSRLS: ${escapeHtml(String(proof?.db_role_security?.rolbypassrls ?? false))})<br/>
         Skema: PostgreSQL 9 Tabel (UNIQUE request_id pada data_consent &amp; Transaksi Atomik ACID)
       </div>
     </div>

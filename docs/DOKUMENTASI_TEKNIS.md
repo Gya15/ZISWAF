@@ -112,3 +112,4 @@ Selain 12 skenario proposal, `npm test` juga memverifikasi seluruh 12 perbaikan 
 - **`QA-DB-02`**: Eksekusi transaksi database atomik (`BEGIN` / `COMMIT` / `ROLLBACK`) pada seluruh proses multi-tabel (keputusan, pencabutan, kedaluwarsa, penghapusan, dan registrasi).
 - **`QA-DB-03`**: Sinkronisasi otomatis status tabel `data_consent` pada proses kedaluwarsa izin maupun pencabutan akses massal saat penghapusan data.
 - **`QA-CFG-01`**: Penghapusan seluruh nilai bawaan password database dari kode sumber (`server/config.js` & `docker-compose.yml`), mewajibkan konfigurasi rahasia melalui `.env`.
+- **`QA-DB-04`**: Pemisahan akun pemilik skema (`POSTGRES_USER`) dan akun runtime aplikasi terbatas (`APP_DB_USER=ziswaf_app` dengan `NOSUPERUSER`, `NOBYPASSRLS`, `NOCREATEDB`, `NOCREATEROLE`, tanpa hak DDL `CREATE ON SCHEMA public`), disertai pemeriksaan `pg_roles` saat *runtime* yang menolak koneksi apabila `rolsuper` atau `rolbypassrls` bernilai `true`.
