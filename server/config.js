@@ -30,6 +30,18 @@ function extractUrlUsername(connUrl) {
   }
 }
 
+function replaceUrlCredentials(connUrl, username, password) {
+  if (!connUrl || !username || !password) return '';
+  try {
+    const u = new URL(connUrl);
+    u.username = username;
+    u.password = password;
+    return u.toString();
+  } catch {
+    return '';
+  }
+}
+
 function readConfig() {
   const NODE_ENV = (process.env.NODE_ENV || 'development').toLowerCase();
   const isProduction = NODE_ENV === 'production';
@@ -47,17 +59,41 @@ function readConfig() {
 
   const APP_DB_USER = process.env.APP_DB_USER || '';
   const APP_DB_PASSWORD = process.env.APP_DB_PASSWORD || '';
+  const DERIVE_APP_URL_FROM_INTEGRATION =
+    String(process.env.DERIVE_APP_URL_FROM_INTEGRATION || 'false').toLowerCase() === 'true';
+
+  const integrationBaseUrl =
+    process.env.DATABASE_URL_UNPOOLED ||
+    process.env.POSTGRES_URL_NON_POOLING ||
+    process.env.DATABASE_URL ||
+    process.env.POSTGRES_URL ||
+    '';
 
   let ADMIN_DATABASE_URL =
-    process.env.ADMIN_DATABASE_URL || process.env.DATABASE_URL_UNPOOLED || '';
+    process.env.ADMIN_DATABASE_URL ||
+    process.env.DATABASE_URL_UNPOOLED ||
+    (DERIVE_APP_URL_FROM_INTEGRATION ? integrationBaseUrl : '') ||
+    '';
   if (!ADMIN_DATABASE_URL && POSTGRES_USER && POSTGRES_PASSWORD && POSTGRES_DB) {
     ADMIN_DATABASE_URL = `postgresql://${encodeURIComponent(POSTGRES_USER)}:${encodeURIComponent(POSTGRES_PASSWORD)}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}`;
   }
 
   // Runtime aplikasi TIDAK BOLEH jatuh kembali (fallback) ke akun superuser POSTGRES_USER!
-  // APP_DATABASE_URL menjadi prioritas utama (mis. role ziswaf_app di Vercel + Neon Postgres)
-  // agar tidak bentrok dengan variabel DATABASE_URL yang dikelola otomatis oleh integrasi Marketplace.
-  let DATABASE_URL = process.env.APP_DATABASE_URL || process.env.DATABASE_URL || '';
+  // APP_DATABASE_URL menjadi prioritas utama; pada Vercel Marketplace (Neon/Prisma Postgres),
+  // DERIVE_APP_URL_FROM_INTEGRATION membentuk koneksi runtime memakai role terbatas APP_DB_USER.
+  let DATABASE_URL = process.env.APP_DATABASE_URL || '';
+  if (
+    !DATABASE_URL &&
+    DERIVE_APP_URL_FROM_INTEGRATION &&
+    integrationBaseUrl &&
+    APP_DB_USER &&
+    APP_DB_PASSWORD
+  ) {
+    DATABASE_URL = replaceUrlCredentials(integrationBaseUrl, APP_DB_USER, APP_DB_PASSWORD);
+  }
+  if (!DATABASE_URL) {
+    DATABASE_URL = process.env.DATABASE_URL || '';
+  }
   if (!DATABASE_URL && APP_DB_USER && APP_DB_PASSWORD && POSTGRES_DB) {
     DATABASE_URL = `postgresql://${encodeURIComponent(APP_DB_USER)}:${encodeURIComponent(APP_DB_PASSWORD)}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}`;
   }
