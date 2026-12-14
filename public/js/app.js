@@ -294,14 +294,49 @@ function renderPortalScreen() {
       </div>
       <button type="button" class="btn btn--utama" data-action="login-submit">Masuk</button>
       ${
-        mode === 'Masuk'
+        mode === 'Masuk' && state.serverConfig.demo_mode_enabled
           ? `<button type="button" class="btn btn--sekunder" data-action="login-simulate-fail">Simulasikan gagal masuk</button>`
-          : `<button type="button" class="btn btn--sekunder" data-action="portal-mode" data-mode="Masuk">Coba lagi</button>`
+          : mode === 'Gagal'
+          ? `<button type="button" class="btn btn--sekunder" data-action="portal-mode" data-mode="Masuk">Coba lagi</button>`
+          : ''
       }
-      <p class="overline-muted">AKUN DEMO DENGAN PERAN YANG SUDAH DITETAPKAN</p>
-      <button type="button" class="btn btn--sekunder" data-action="demo-login" data-role="ADMIN_KEUANGAN">Admin Keuangan</button>
-      <button type="button" class="btn btn--sekunder" data-action="demo-login" data-role="ADMIN_VERIFIKASI">Admin Verifikasi</button>
-      <button type="button" class="btn btn--sekunder" data-action="demo-login" data-role="AUDITOR_SYARIAH">Auditor Syariah</button>
+      ${
+        state.serverConfig.demo_mode_enabled
+          ? `
+            <p class="overline-muted">AKUN DEMO DENGAN PERAN YANG SUDAH DITETAPKAN (MODE PENGEMBANGAN)</p>
+            <div class="demo-cred-card" aria-label="Informasi akun demo pengembangan">
+              <p class="soft-callout__title">Daftar Kredensial Akun Demo (4 Peran)</p>
+              <div class="demo-cred-list">
+                <div class="demo-cred-row">
+                  <span class="demo-cred-row__role">Muzakki (MZ-024)</span>
+                  <span class="demo-cred-row__email">muzakki@contoh.id</span>
+                </div>
+                <div class="demo-cred-row">
+                  <span class="demo-cred-row__role">Admin Keuangan</span>
+                  <span class="demo-cred-row__email">keuangan@amanah.id</span>
+                </div>
+                <div class="demo-cred-row">
+                  <span class="demo-cred-row__role">Admin Verifikasi</span>
+                  <span class="demo-cred-row__email">verifikasi@amanah.id</span>
+                </div>
+                <div class="demo-cred-row">
+                  <span class="demo-cred-row__role">Auditor Syariah</span>
+                  <span class="demo-cred-row__email">auditor@amanah.id</span>
+                </div>
+              </div>
+              <div class="demo-cred-pass">
+                <span>Kata sandi seluruh akun demo:</span>
+                <code>amanah2026</code>
+              </div>
+              <p class="helper-caption">Pilih peran di bawah untuk mengisi surel, masukkan kata sandi di atas, lalu klik Masuk.</p>
+            </div>
+            <button type="button" class="btn btn--sekunder" data-action="demo-login" data-role="MUZAKKI">Muzakki (MZ-024)</button>
+            <button type="button" class="btn btn--sekunder" data-action="demo-login" data-role="ADMIN_KEUANGAN">Admin Keuangan</button>
+            <button type="button" class="btn btn--sekunder" data-action="demo-login" data-role="ADMIN_VERIFIKASI">Admin Verifikasi</button>
+            <button type="button" class="btn btn--sekunder" data-action="demo-login" data-role="AUDITOR_SYARIAH">Auditor Syariah</button>
+          `
+          : ''
+      }
       <button type="button" class="btn btn--sekunder" data-action="portal-mode" data-mode="Daftar">Belum punya akun? Daftar</button>
     `;
   } else if (mode === 'Daftar') {

@@ -480,6 +480,65 @@ select {
   color: var(--warna-muted);
 }
 
+.demo-cred-card {
+  background: var(--warna-soft);
+  border: 1px solid var(--warna-line);
+  border-radius: 12px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.demo-cred-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.demo-cred-row {
+  background: var(--warna-white);
+  border: 1px solid var(--warna-line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.demo-cred-row__role {
+  font-weight: 600;
+  color: var(--warna-ink);
+}
+
+.demo-cred-row__email {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  color: var(--warna-green);
+}
+
+.demo-cred-pass {
+  font-size: 12px;
+  color: var(--warna-ink);
+  background: var(--warna-white);
+  border: 1px dashed var(--warna-green);
+  border-radius: 8px;
+  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.demo-cred-pass code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-weight: 700;
+  color: var(--warna-green);
+}
+
 /* ============================================================================
    DATA ROWS, PROGRESS BARS, STATUS BADGES
    ============================================================================ */
