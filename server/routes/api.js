@@ -10,6 +10,12 @@ const {
 const { requireRole, authenticateSession, ROLE_SHORT_LABELS } = require('../middleware/rbac');
 
 const VALID_CATEGORIES = ['Zakat', 'Infak', 'Sedekah', 'Wakaf'];
+const VALID_PAYMENT_METHODS = [
+  'QRIS',
+  'Transfer bank',
+  'Virtual Account Syariah',
+  'Dompet Digital',
+];
 const VALID_ATTRIBUTES = ['Nomor telepon', 'Alamat surel', 'Kota domisili', 'Nama lengkap'];
 const VALID_ACCOUNT_STATUSES = ['ACTIVE', 'INACTIVE', 'SUSPENDED'];
 
@@ -657,6 +663,73 @@ async function handleApiRequest(req, res, pathname, searchParams) {
           status: newTrx.status,
         },
         aggregates,
+      });
+    }
+
+    // ------------------------------------------------------------------------
+    // POST /api/muzakki/contributions — Kontribusi ZISWAF mandiri oleh Muzakki
+    // Mengikat transaksi langsung ke akun sesi Muzakki sendiri (tanpa impersonasi akun lain)
+    // ------------------------------------------------------------------------
+    if (method === 'POST' && pathname === '/api/muzakki/contributions') {
+      const guard = await requireRole(req, ['MUZAKKI'], 'MUZAKKI-CONTRIBUTE');
+      if (!guard.ok) return sendJson(res, guard.status, { ok: false, error: guard.error });
+
+      const body = await readJsonBody(req);
+      const category = String(body.category || '').trim();
+      const amount = parseNominalInput(body.amount);
+      const paymentMethod = String(body.payment_method || 'QRIS').trim();
+
+      if (!VALID_CATEGORIES.includes(category)) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: 'Kategori ZISWAF tidak valid. Pilih Zakat, Infak, Sedekah, atau Wakaf.',
+        });
+      }
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: 'Nominal kontribusi harus berupa angka positif lebih dari Rp 0.',
+        });
+      }
+      if (!VALID_PAYMENT_METHODS.includes(paymentMethod)) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: `Metode pembayaran harus salah satu dari: ${VALID_PAYMENT_METHODS.join(', ')}.`,
+        });
+      }
+
+      const { transaction: newTrx } = await repo.insertTransaction({
+        targetUser: guard.user,
+        accountCode: guard.user.account_code,
+        category,
+        amount,
+        paymentMethod,
+      });
+
+      await repo.insertAuditLog({
+        actorId: guard.user.user_id,
+        actorRole: 'MUZAKKI',
+        actorRoleLabel: 'Muzakki',
+        targetUserId: guard.user.user_id,
+        objectRef: newTrx.reference_code,
+        action: 'Kontribusi ZISWAF mandiri ditunaikan',
+        dataType: 'TRANSACTION',
+        decision: 'TERCATAT',
+        resultCode: 'CREATED',
+      });
+
+      return sendJson(res, 201, {
+        ok: true,
+        transaction: {
+          reference_code: newTrx.reference_code,
+          account_code: newTrx.account_code,
+          category: newTrx.category,
+          amount: newTrx.amount,
+          payment_method: newTrx.payment_method,
+          display_date_short: newTrx.display_date_short,
+          display_date_full: newTrx.display_date_full,
+          status: newTrx.muzakki_status || 'Berhasil',
+        },
       });
     }
 

@@ -497,9 +497,67 @@ async function getAllTransactionsRaw() {
   return getStore().transactions.map(normalizeTrxRow);
 }
 
-async function insertTransaction({ targetUser, accountCode, category, amount, dateLabel }) {
-  const shortDate = dateLabel.replace('Desember', 'Des');
-  const fullDate = `${dateLabel} · 10.00 WIB`;
+function formatIndonesianWibLabels(dateObj = new Date()) {
+  const monthsFull = [
+    'Januari',
+    'Februari',
+    'Maret',
+    'April',
+    'Mei',
+    'Juni',
+    'Juli',
+    'Agustus',
+    'September',
+    'Oktober',
+    'November',
+    'Desember',
+  ];
+  const monthsShort = [
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'Mei',
+    'Jun',
+    'Jul',
+    'Agu',
+    'Sep',
+    'Okt',
+    'Nov',
+    'Des',
+  ];
+  const wib = new Date(dateObj.getTime() + 7 * 3600 * 1000);
+  const dd = String(wib.getUTCDate()).padStart(2, '0');
+  const mIdx = wib.getUTCMonth();
+  const yyyy = wib.getUTCFullYear();
+  const hh = String(wib.getUTCHours()).padStart(2, '0');
+  const mm = String(wib.getUTCMinutes()).padStart(2, '0');
+  return {
+    shortDate: `${dd} ${monthsShort[mIdx]} ${yyyy}`,
+    fullDate: `${dd} ${monthsFull[mIdx]} ${yyyy} · ${hh}.${mm} WIB`,
+  };
+}
+
+async function insertTransaction({
+  targetUser,
+  accountCode,
+  category,
+  amount,
+  dateLabel,
+  paymentMethod = 'Transfer bank',
+}) {
+  const cleanMethod = String(paymentMethod || 'Transfer bank').trim() || 'Transfer bank';
+  let shortDate;
+  let fullDate;
+  if (dateLabel && String(dateLabel).trim()) {
+    const cleanLabel = String(dateLabel).trim();
+    shortDate = cleanLabel.replace('Desember', 'Des');
+    fullDate = `${cleanLabel} · 10.00 WIB`;
+  } else {
+    const generated = formatIndonesianWibLabels(new Date());
+    shortDate = generated.shortDate;
+    fullDate = generated.fullDate;
+  }
 
   if (await usePg()) {
     const pool = getPool();
@@ -515,7 +573,7 @@ async function insertTransaction({ targetUser, accountCode, category, amount, da
         trx_id, reference_code, user_id, account_code, category, amount,
         payment_method, transaction_date, display_date_short, display_date_full,
         status, muzakki_status, include_in_muzakki_initial, created_via_simulation
-      ) VALUES ($1,$2,$3,$4,$5,$6,'Transfer bank',NOW(),$7,$8,'Tercatat','Berhasil',TRUE,TRUE)
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,NOW(),$8,$9,'Tercatat','Berhasil',TRUE,TRUE)
       RETURNING *`,
       [
         crypto.randomUUID(),
@@ -524,6 +582,7 @@ async function insertTransaction({ targetUser, accountCode, category, amount, da
         accountCode,
         category,
         amount,
+        cleanMethod,
         shortDate,
         fullDate,
       ]
@@ -543,7 +602,7 @@ async function insertTransaction({ targetUser, accountCode, category, amount, da
     account_code: accountCode,
     category,
     amount,
-    payment_method: 'Transfer bank',
+    payment_method: cleanMethod,
     transaction_date: new Date().toISOString(),
     display_date_short: shortDate,
     display_date_full: fullDate,

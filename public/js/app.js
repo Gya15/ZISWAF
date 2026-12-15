@@ -93,6 +93,11 @@ const state = {
     amount: 'Rp 500.000',
     date_label: '08 Desember 2026',
   },
+  draftMuzakkiTrx: {
+    category: 'Zakat',
+    amount: 'Rp 250.000',
+    payment_method: 'QRIS',
+  },
   draftEditTrx: {
     reference_code: 'TRX-0042',
     category: 'Zakat',
@@ -426,8 +431,10 @@ function renderMuzakkiContent() {
           <p class="hero-card__desc">Lihat kontribusi Anda dan tentukan siapa yang dapat mengakses data Anda.</p>
           <p class="hero-card__overline hero-card__overline--semi">TOTAL BULAN INI</p>
           <p class="hero-card__metric hero-card__metric--lg">${escapeHtml(formatRupiah(total))}</p>
-          <p class="hero-card__note">Ringkasan data awal simulasi</p>
+          <p class="hero-card__note">${state.muzakkiTransactions.length} kontribusi tercatat pada akun ${escapeHtml(state.user?.account_code || 'MZ-024')}</p>
         </div>
+
+        <button type="button" class="btn btn--utama" data-action="open-muzakki-contribute">+ Tunaikan ZISWAF</button>
 
         <div class="surface-card">
           <h3 class="surface-card__title">Komposisi dana</h3>
@@ -475,8 +482,10 @@ function renderMuzakkiContent() {
           <p class="hero-card__overline">TOTAL KONTRIBUSI</p>
           <p class="hero-card__metric hero-card__metric--white">${escapeHtml(formatRupiah(total))}</p>
           <p class="hero-card__desc">${escapeHtml(state.muzakkiTransactions.length)} transaksi diterima · Desember 2026</p>
-          <p class="hero-card__note">Ringkasan data awal simulasi</p>
+          <p class="hero-card__note">Tercatat dengan kode pseudonim ${escapeHtml(state.user?.account_code || 'MZ-024')}</p>
         </div>
+
+        <button type="button" class="btn btn--utama" data-action="open-muzakki-contribute">+ Tunaikan ZISWAF</button>
 
         <div class="filter-pills" role="group" aria-label="Filter kategori">
           ${['', 'Zakat', 'Infak', 'Sedekah', 'Wakaf']
@@ -1272,6 +1281,72 @@ function renderDialogOverlay() {
       break;
     }
 
+    case 'Tunaikan': {
+      title = 'Tunaikan ZISWAF';
+      const d = state.draftMuzakkiTrx;
+      const ownCode = state.user?.account_code || 'MZ-024';
+      content = `
+        <p class="section-subtitle">Salurkan kontribusi ZISWAF dari akun Anda (${escapeHtml(ownCode)}). Identitas pribadi tetap terenkripsi dan tidak dibuka ke Admin Keuangan.</p>
+        <div class="form-field form-field--dialog">
+          <label class="form-field__label" for="dlgMzTrxCat">Jenis dana ZISWAF</label>
+          <input id="dlgMzTrxCat" class="form-field__input" type="text" value="${escapeHtml(d.category)}" readonly />
+        </div>
+        <div class="filter-pills" role="group" aria-label="Pilih kategori ZISWAF">
+          ${['Zakat', 'Infak', 'Sedekah', 'Wakaf']
+            .map(
+              (cat) => `
+                <button
+                  type="button"
+                  class="chip-btn ${d.category === cat ? 'chip-btn--active' : ''}"
+                  data-action="set-muzakki-trx-cat"
+                  data-cat="${cat}"
+                >
+                  ${cat}
+                </button>
+              `
+            )
+            .join('')}
+        </div>
+        <div class="form-field form-field--dialog">
+          <label class="form-field__label" for="dlgMzTrxAmt">Nominal kontribusi</label>
+          <input id="dlgMzTrxAmt" class="form-field__input" type="text" value="${escapeHtml(d.amount)}" placeholder="Contoh: Rp 250.000" data-bind="draftMuzakkiTrx.amount" />
+        </div>
+        <div class="filter-pills" role="group" aria-label="Pilihan nominal cepat">
+          ${['Rp 100.000', 'Rp 250.000', 'Rp 500.000', 'Rp 1.000.000']
+            .map(
+              (preset) => `
+                <button
+                  type="button"
+                  class="chip-btn ${d.amount === preset ? 'chip-btn--active' : ''}"
+                  data-action="set-muzakki-trx-amount"
+                  data-amount="${preset}"
+                >
+                  ${preset}
+                </button>
+              `
+            )
+            .join('')}
+        </div>
+        <div class="form-field form-field--dialog">
+          <label class="form-field__label" for="dlgMzTrxMethod">Metode pembayaran</label>
+          <select id="dlgMzTrxMethod" class="form-field__input" data-bind="draftMuzakkiTrx.payment_method">
+            ${['QRIS', 'Transfer bank', 'Virtual Account Syariah', 'Dompet Digital']
+              .map(
+                (m) =>
+                  `<option value="${m}" ${d.payment_method === m ? 'selected' : ''}>${m}</option>`
+              )
+              .join('')}
+          </select>
+        </div>
+        <div class="soft-callout soft-callout--compact">
+          <p class="soft-callout__title">Privasi Digital Amanah</p>
+          <p class="soft-callout__desc">Laporan keuangan lembaga hanya menerima kode pseudonim ${escapeHtml(ownCode)}, kategori, dan nominal tanpa nama, surel, atau nomor telepon Anda.</p>
+        </div>
+        <button type="button" class="btn btn--utama" data-action="submit-muzakki-contribute">Bayar &amp; catat kontribusi</button>
+      `;
+      break;
+    }
+
     case 'Tambah': {
       title = 'Tambah transaksi';
       const d = state.draftAddTrx;
@@ -1486,10 +1561,11 @@ function renderDialogOverlay() {
       const errMsg =
         payload?.error ||
         'Penyimpanan gagal dalam simulasi. Data transaksi belum ditambahkan. Coba lagi dengan data contoh.';
+      const returnDlg = payload?.returnDialog || 'Tambah';
       content = `
         <div>${renderStatusBadge('Gagal')}</div>
         <p class="section-subtitle">${escapeHtml(errMsg)}</p>
-        <button type="button" class="btn btn--utama" data-action="open-dialog" data-dialog="Tambah">Kembali ke formulir</button>
+        <button type="button" class="btn btn--utama" data-action="open-dialog" data-dialog="${escapeHtml(returnDlg)}">Kembali ke formulir</button>
       `;
       break;
     }
@@ -2174,6 +2250,45 @@ async function handleAction(action, btn) {
         state.dialog = { type: 'Berhasil' };
         await syncRoleData();
       }
+      break;
+    }
+
+    case 'open-muzakki-contribute': {
+      state.dialog = { type: 'Tunaikan' };
+      renderApp();
+      break;
+    }
+
+    case 'set-muzakki-trx-cat': {
+      state.draftMuzakkiTrx.category = btn.dataset.cat || 'Zakat';
+      renderApp();
+      break;
+    }
+
+    case 'set-muzakki-trx-amount': {
+      state.draftMuzakkiTrx.amount = btn.dataset.amount || 'Rp 250.000';
+      renderApp();
+      break;
+    }
+
+    case 'submit-muzakki-contribute': {
+      const res = await apiRequest('/api/muzakki/contributions', {
+        method: 'POST',
+        body: state.draftMuzakkiTrx,
+      });
+      if (!res.ok) {
+        state.dialog = {
+          type: 'Gagal',
+          payload: { error: res.data?.error, returnDialog: 'Tunaikan' },
+        };
+        renderApp();
+        return;
+      }
+      const trx = res.data.transaction;
+      state.notificationTitle = 'Kontribusi berhasil dicatat';
+      state.notificationBody = `Terima kasih, kontribusi ${trx.category} sebesar ${formatRupiah(trx.amount)} (${trx.reference_code} · ${trx.payment_method}) telah berhasil dicatat pada akun ${trx.account_code}.`;
+      state.dialog = { type: 'Berhasil' };
+      await syncRoleData();
       break;
     }
 

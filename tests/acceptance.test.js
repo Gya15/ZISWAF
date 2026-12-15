@@ -310,6 +310,49 @@ async function runAcceptanceTests() {
       assert.strictEqual(emptyCat.status, 400);
     });
 
+    // TC-13: Muzakki dapat menunaikan kontribusi ZISWAF mandiri untuk akunnya sendiri (tanpa impersonasi & tetap pseudonim)
+    await check('TC-13', 'Muzakki dapat menunaikan kontribusi ZISWAF mandiri dan tercatat pseudonim pada laporan agregat', async () => {
+      // Peran selain Muzakki tidak boleh memakai endpoint kontribusi mandiri Muzakki
+      const financeBlocked = await requestJson(baseUrl, '/api/muzakki/contributions', {
+        method: 'POST',
+        token: keuanganToken,
+        body: { category: 'Wakaf', amount: '350000', payment_method: 'QRIS' },
+      });
+      assert.strictEqual(financeBlocked.status, 403);
+
+      // Muzakki menunaikan Wakaf via QRIS (percobaan menyisipkan account_code lain diabaikan server)
+      const contribRes = await requestJson(baseUrl, '/api/muzakki/contributions', {
+        method: 'POST',
+        token: muzakkiToken,
+        body: {
+          category: 'Wakaf',
+          amount: 'Rp 350.000',
+          payment_method: 'QRIS',
+          account_code: 'MZ-019',
+        },
+      });
+      assert.strictEqual(contribRes.status, 201);
+      assert.strictEqual(contribRes.data.transaction.account_code, 'MZ-024');
+      assert.strictEqual(contribRes.data.transaction.category, 'Wakaf');
+      assert.strictEqual(contribRes.data.transaction.amount, 350000);
+      assert.strictEqual(contribRes.data.transaction.payment_method, 'QRIS');
+
+      // Riwayat Muzakki langsung bertambah
+      const mzList = await requestJson(baseUrl, '/api/transactions', { token: muzakkiToken });
+      assert.strictEqual(mzList.status, 200);
+      assert.ok(
+        mzList.data.transactions.some(
+          (t) => t.reference_code === contribRes.data.transaction.reference_code
+        )
+      );
+
+      // Laporan agregat Admin Keuangan ikut terbarui secara pseudonim tanpa bocor PII
+      const finReport = await requestJson(baseUrl, '/api/transactions', { token: keuanganToken });
+      assert.strictEqual(finReport.status, 200);
+      assert.strictEqual(finReport.data.aggregates.total_amount, 125850000);
+      assert.ok(!JSON.stringify(finReport.data).includes('muzakki@contoh.id'));
+    });
+
     // ========================================================================
     // BAGIAN 2: REGRESI TEMUAN AUDIT QA (12/12 TEMUAN QA)
     // ========================================================================
@@ -706,7 +749,7 @@ async function runAcceptanceTests() {
     });
 
     console.log('====================================================================');
-    console.log('SELURUH PENGUJIAN BERHASIL (25/25 PASS: 12 TC PROPOSAL + 13 QA FIXES)');
+    console.log(`SELURUH PENGUJIAN BERHASIL (${passed.length}/${passed.length} PASS: TC PROPOSAL + QA FIXES)`);
     console.log(`Engine Basis Data Uji: ${dbStatus.engine_label}`);
     console.log('====================================================================');
     passed.forEach((line) => console.log(` [PASS] ${line}`));
